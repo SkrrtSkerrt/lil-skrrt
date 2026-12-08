@@ -4,7 +4,7 @@ let
   src = ../ui-tui;
   npmDeps = pkgs.fetchNpmDeps {
     inherit src;
-    hash = "sha256-lhRQflv2m0EXOTYRume1yYiTxB2rjhiE/tPMTHRHjKs=";
+    hash = "sha256-QjrRzG64OKWPYacH+d32blbL1sbI3poANqviK4lYigU=";
   };
 
   npm = hermesNpmLib.mkNpmPassthru { folder = "ui-tui"; attr = "tui"; pname = "hermes-tui"; };

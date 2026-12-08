@@ -31,6 +31,8 @@ const websiteDir = resolve(scriptDir, "..");
 const extractScript = join(scriptDir, "extract-skills.py");
 const llmsScript = join(scriptDir, "generate-llms-txt.py");
 const outputFile = join(websiteDir, "src", "data", "skills.json");
+const skillsMetaFile = join(websiteDir, "src", "data", "skills-meta.json");
+const userStoriesFile = join(websiteDir, "src", "data", "userStories.json");
 const unifiedIndexFile = join(websiteDir, "static", "api", "skills-index.json");
 const UNIFIED_INDEX_URL =
   "https://hermes-agent.github.com/SkrrtSkerrt/hermes-agent/docs/api/skills-index.json";
@@ -39,6 +41,7 @@ const UNIFIED_INDEX_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24h
 function writeEmptyFallback(reason) {
   mkdirSync(dirname(outputFile), { recursive: true });
   writeFileSync(outputFile, "[]\n");
+  writeFileSync(skillsMetaFile, '{"totalSkills":0,"bySource":{}}\n');
   console.warn(
     `[prebuild] extract-skills.py skipped (${reason}); wrote empty skills.json. ` +
       `Install python3 + pyyaml locally for a populated Skills Hub page.`,
@@ -119,6 +122,14 @@ async function ensureUnifiedIndex() {
 
 // 0) Pull unified index if we don't have a fresh one.
 await ensureUnifiedIndex();
+
+// User stories are local site content and may be gitignored by the project.
+// A clean checkout still needs an importable module for the collage component.
+if (!existsSync(userStoriesFile)) {
+  mkdirSync(dirname(userStoriesFile), { recursive: true });
+  writeFileSync(userStoriesFile, "[]\n");
+  console.log("[prebuild] userStories.json not found; using an empty story list.");
+}
 
 // 1) skills.json — required for the Skills Hub page.
 if (!existsSync(extractScript)) {

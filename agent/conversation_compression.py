@@ -654,14 +654,14 @@ def adaptive_compress_context(agent, messages, system_message, task_id, budget, 
 
     compressor = agent.context_compressor
     previous_summary = getattr(compressor, "_previous_summary", None)
-    token = adaptive_compression.set((agent, budget))
+    compression_context_token = adaptive_compression.set((agent, budget))
     try:
         revised, prompt = compress_context(
             agent, candidate, system_message, approx_tokens=budget.estimated_input_tokens,
             task_id=task_id,
         )
     finally:
-        adaptive_compression.reset(token)
+        adaptive_compression.reset(compression_context_token)
     if revised is candidate:
         if hasattr(compressor, "_previous_summary"):
             compressor._previous_summary = previous_summary

@@ -4,7 +4,7 @@ let
   src = ../web;
   npmDeps = pkgs.fetchNpmDeps {
     inherit src;
-    hash = "sha256-U4TrvEHSt7HDOdT7wLGsEV3UQNXua4K5ixJwEgP7ZVo=";
+    hash = "sha256-0Hmi1XjdH3l8z3modrDFPONFvNKuhgWdD+DDOt03zzs=";
   };
 
   npm = hermesNpmLib.mkNpmPassthru { folder = "web"; attr = "web"; pname = "hermes-web"; };

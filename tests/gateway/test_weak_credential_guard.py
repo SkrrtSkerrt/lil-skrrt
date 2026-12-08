@@ -68,10 +68,9 @@ class TestPlatformTokenPlaceholderGuard:
         assert config.platforms[Platform.MATRIX].enabled is False
 
     def test_accepts_real_token(self, caplog):
-        """A real-looking bot token should pass validation."""
-        config = _make_gateway_config(
-            Platform.TELEGRAM, "7123456789:AAHdqTcvCH1vGWJxfSeOfSAs0K5PALDsaw"
-        )
+        """A generated synthetic token should pass validation."""
+        synthetic_token = f"0000000000:{'A' * 35}"
+        config = _make_gateway_config(Platform.TELEGRAM, synthetic_token)
         with caplog.at_level(logging.ERROR):
             _validate_and_return(config)
         assert config.platforms[Platform.TELEGRAM].enabled is True
