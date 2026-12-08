@@ -54,7 +54,16 @@ def test_setup_probe_reads_real_file_with_normal_agent_tool_path(tmp_path, monke
 
     from agent.context_budget import OllamaContext
     from run_agent import AIAgent
+    from toolsets import resolve_toolset
+    from tools.registry import registry
 
+    get_definitions = registry.get_definitions
+
+    def local_definitions(tool_names, *args, **kwargs):
+        assert set(tool_names) <= set(resolve_toolset("file"))
+        return get_definitions(tool_names, *args, **kwargs)
+
+    monkeypatch.setattr(registry, "get_definitions", local_definitions)
     metadata = OllamaContext(65536, 131072)
     monkeypatch.setattr(local_setup, "discover_ollama", lambda *_: metadata)
     monkeypatch.setattr("agent.context_budget.discover_ollama", lambda *_: metadata)
@@ -86,7 +95,7 @@ def test_setup_probe_reads_real_file_with_normal_agent_tool_path(tmp_path, monke
     monkeypatch.setattr(AIAgent, "_interruptible_streaming_api_call", reply)
     config = {
         "model": {"default": "qwen3.5:9b", "base_url": f"{local_setup.OLLAMA_URL}/v1"},
-        "platform_toolsets": {"cli": ["file"]},
+        "platform_toolsets": {"cli": ["file", "browser"]},
     }
     result = local_setup._check_file_access(config, tmp_path)
     assert result.runtime_context_capacity == 65536

@@ -37,17 +37,22 @@ def _installed_models():
 
 
 def _check_file_access(config, workspace):
-    from model_tools import get_tool_definitions
     from run_agent import AIAgent
+    from toolsets import resolve_toolset
+    from tools.registry import registry
 
     model = config["model"]["default"]
     base_url = config["model"]["base_url"]
     if discover_ollama(base_url, model) is None:
         raise RuntimeError("Ollama could not verify this model as local.")
-    tools = get_tool_definitions(
-        enabled_toolsets=sorted(_get_platform_tools(config, "cli", include_default_mcp_servers=False)),
-        quiet_mode=True,
-    )
+    toolsets = _get_platform_tools(config, "cli", include_default_mcp_servers=False)
+    tool_names = {name for toolset in toolsets for name in resolve_toolset(toolset)}
+    # Estimate configured schemas without running optional provider availability checks.
+    tools = [
+        {"type": "function", "function": {**schema, "name": name}}
+        for name in sorted(tool_names)
+        if (schema := registry.get_schema(name)) is not None
+    ]
     read_tools = [tool for tool in tools if tool["function"]["name"] == "read_file"]
     if not read_tools:
         raise RuntimeError("The CLI profile currently disables read_file.")
