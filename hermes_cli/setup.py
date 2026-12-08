@@ -3042,6 +3042,15 @@ def run_setup_wizard(args):
         return
     ensure_hermes_home()
 
+    if getattr(args, "section", None) == "local":
+        if getattr(args, "non_interactive", False) or not is_interactive_stdin():
+            print_error("Run lil-skrrt setup local in an interactive terminal.")
+            raise SystemExit(1)
+        from hermes_cli.local_setup import run_local_setup
+        if not run_local_setup():
+            raise SystemExit(1)
+        return
+
     reset_requested = bool(getattr(args, "reset", False))
     if reset_requested:
         save_config(copy.deepcopy(DEFAULT_CONFIG))
@@ -3176,7 +3185,7 @@ def run_setup_wizard(args):
         print_info("Running the full wizard — each prompt shows your current value.")
         print_info("Press Enter to keep it, or type a new value to change it.")
         print_info("")
-        print_info("Tip: jump straight to a section with 'lil-skrrt setup model|terminal|")
+        print_info("Tip: jump straight to a section with 'lil-skrrt setup local|model|terminal|")
         print_info("     gateway|tools|agent', or fill only missing items with --quick.")
         # Fall through to the "Full Setup — run all sections" block below.
         # --reconfigure is now the default on existing installs; the flag
@@ -3199,10 +3208,11 @@ def run_setup_wizard(args):
         setup_mode = prompt_choice("How would you like to set up Lil Skrrt?", [
             "Quick setup — provider, model & messaging (recommended)",
             "Full setup — configure everything",
+            "Local setup — Ollama model, project directory & file check",
         ], 0)
 
-        if setup_mode == 0:
-            _run_first_time_quick_setup(config, hermes_home, is_existing)
+        if setup_mode in (0, 2):
+            _run_first_time_quick_setup(config, hermes_home, is_existing, local=setup_mode == 2)
             return
 
     # ── Full Setup — run all sections ──
@@ -3249,17 +3259,26 @@ def run_setup_wizard(args):
     _print_setup_summary(config, hermes_home)
 
 
-def _run_first_time_quick_setup(config: dict, hermes_home, is_existing: bool):
+def _run_first_time_quick_setup(config: dict, hermes_home, is_existing: bool, *, local: bool = False):
     """Streamlined first-time setup: provider, model, terminal & messaging.
 
     Applies sensible defaults for TTS (Edge), agent settings, and tools —
     the user can customize later via ``lil-skrrt setup <section>``.
     """
-    # Step 1: Model & Provider (essential — skips rotation/vision/TTS)
-    setup_model_provider(config, quick=True)
+    local_configured = False
+    if local:
+        from hermes_cli.local_setup import run_local_setup
+        local_configured = run_local_setup()
+        if local_configured:
+            updated = load_config()
+            config.clear()
+            config.update(updated)
+        else:
+            print_info("Continuing with standard provider setup. Retry Ollama with 'lil-skrrt setup local'.")
 
-    # Step 2: Terminal Backend — where commands run is a core decision
-    setup_terminal_backend(config)
+    if not local_configured:
+        setup_model_provider(config, quick=True)
+        setup_terminal_backend(config)
 
     # Step 3: Apply defaults for everything else
     _apply_default_agent_settings(config)

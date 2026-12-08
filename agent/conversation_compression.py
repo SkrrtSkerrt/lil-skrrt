@@ -281,6 +281,9 @@ def compress_context(
         prompt — the session is NOT rotated.  Callers should detect the
         no-op via ``len(returned) == len(input)`` and stop the retry loop.
     """
+    from agent.context_compressor import adaptive_compression
+    ace = adaptive_compression.get()
+
     # Lazy feasibility check — run the auxiliary-provider probe + context
     # length lookup just-in-time on the first compression attempt instead of
     # at AIAgent.__init__. Saves ~400ms cold off every short session that
@@ -288,7 +291,7 @@ def compress_context(
     # The check itself sets ``agent._compression_warning`` so the
     # status-callback replay machinery still emits the warning to the user
     # the first time it would matter.
-    if not getattr(agent, "_compression_feasibility_checked", True):
+    if ace is None and not getattr(agent, "_compression_feasibility_checked", True):
         try:
             check_compression_model_feasibility(agent)
         finally:
@@ -318,6 +321,14 @@ def compress_context(
         # Plugin context engine with strict signature that doesn't accept
         # focus_topic / force — fall back to calling without them.
         compressed = agent.context_compressor.compress(messages, current_tokens=approx_tokens)
+
+    if ace is not None:
+        from agent.context_budget import request_tokens
+        if (agent._interrupt_requested
+                or request_tokens({"messages": compressed}) >= request_tokens({"messages": messages})
+                or (any(m.get("_ace_active_request") for m in messages)
+                    and not any(m.get("_ace_active_request") for m in compressed))):
+            return messages, agent._cached_system_prompt
 
     # If compression aborted (aux LLM failed to produce a usable summary)
     # the compressor returns the input messages unchanged.  Surface the
@@ -601,3 +612,56 @@ __all__ = [
     "compress_context",
     "try_shrink_image_parts_in_messages",
 ]
+
+
+def adaptive_compress_context(agent, messages, system_message, task_id, budget, active_index):
+    """Reclaim space without discarding an active request or unsaved tool result."""
+    from agent.context_budget import request_tokens
+    from agent.context_compressor import adaptive_compression
+    from tools.terminal_tool import get_active_env
+    from tools.tool_result_storage import PERSISTED_OUTPUT_TAG, maybe_persist_tool_result
+
+    def size(items):
+        return request_tokens({"messages": items})
+
+    candidate = [dict(message) for message in messages]
+    if 0 <= active_index < len(candidate):
+        candidate[active_index]["_ace_active_request"] = True
+    env = get_active_env(task_id)
+    can_retrieve = "read_file" in agent.valid_tool_names
+    if env is not None and can_retrieve:
+        threshold = max(4096, budget.effective_context_capacity // 2)
+        for message in candidate:
+            if agent._interrupt_requested:
+                return messages, agent._cached_system_prompt
+            content = message.get("content")
+            if (message.get("role") == "tool" and isinstance(content, str)
+                    and len(content) > threshold and not content.startswith(PERSISTED_OUTPUT_TAG)):
+                message["content"] = maybe_persist_tool_result(
+                    content, message.get("name", "tool"), uuid.uuid4().hex,
+                    env=env, threshold=threshold, preserve_on_failure=True,
+                )
+    if size(candidate) < size(messages):
+        # Spill files are recoverable. Flush the original history before
+        # replacing in-memory tool bodies so a session resume can rebuild it.
+        agent._persist_session(messages)
+        return candidate, agent._cached_system_prompt
+
+    if agent._interrupt_requested:
+        return messages, agent._cached_system_prompt
+
+    compressor = agent.context_compressor
+    previous_summary = getattr(compressor, "_previous_summary", None)
+    token = adaptive_compression.set((agent, budget))
+    try:
+        revised, prompt = compress_context(
+            agent, candidate, system_message, approx_tokens=budget.estimated_input_tokens,
+            task_id=task_id,
+        )
+    finally:
+        adaptive_compression.reset(token)
+    if revised is candidate:
+        if hasattr(compressor, "_previous_summary"):
+            compressor._previous_summary = previous_summary
+        return messages, prompt
+    return revised, prompt

@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import time
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 from agent.auxiliary_client import call_llm, _is_connection_error
@@ -33,6 +34,9 @@ from agent.model_metadata import (
 from agent.redact import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
+
+# Scoped to the synchronous compressor call.
+adaptive_compression = ContextVar("adaptive_compression", default=None)
 
 SUMMARY_PREFIX = (
     "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted "
@@ -1069,7 +1073,22 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             }
             if self.summary_model:
                 call_kwargs["model"] = self.summary_model
-            response = call_llm(**call_kwargs)
+            ace = adaptive_compression.get()
+            if ace is None:
+                response = call_llm(**call_kwargs)
+            else:
+                from agent.auxiliary_client import _get_auxiliary_task_config
+                from agent.context_budget import guarded_summary
+                configured_aux = _get_auxiliary_task_config("compression")
+                if (configured_aux.get("provider") not in (None, "", "auto", "custom")
+                        or configured_aux.get("base_url") not in (None, "", self.base_url)
+                        or configured_aux.get("model") not in (None, "", self.model)):
+                    self._last_summary_error = "ACE automatic compression requires the current local Ollama model"
+                    return None
+                response = guarded_summary(ace[0], call_kwargs["messages"], call_kwargs["max_tokens"])
+                if response is None:
+                    self._last_summary_error = "Local compression could not produce a complete summary within budget"
+                    return None
             content = response.choices[0].message.content
             # Handle cases where content is not a string (e.g., dict from llama.cpp)
             if not isinstance(content, str):
@@ -1077,6 +1096,9 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             # Redact the summary output as well — the summarizer LLM may
             # ignore prompt instructions and echo back secrets verbatim.
             summary = redact_sensitive_text(content.strip())
+            if ace is not None and not summary:
+                self._last_summary_error = "Local compression returned an empty summary"
+                return None
             # Store for iterative updates on next compaction
             self._previous_summary = summary
             self._summary_failure_cooldown_until = 0.0
@@ -1530,7 +1552,8 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             self._summary_failure_cooldown_until = 0.0
         n_messages = len(messages)
         # Only need head + 3 tail messages minimum (token budget decides the real tail size)
-        _min_for_compress = self._protect_head_size(messages) + 3 + 1
+        ace = adaptive_compression.get()
+        _min_for_compress = self._protect_head_size(messages) + (1 if ace else 4)
         if n_messages <= _min_for_compress:
             if not self.quiet_mode:
                 logger.warning(
@@ -1542,10 +1565,12 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         display_tokens = current_tokens if current_tokens else self.last_prompt_tokens or estimate_messages_tokens_rough(messages)
 
         # Phase 1: Prune old tool results (cheap, no LLM call)
-        messages, pruned_count = self._prune_old_tool_results(
-            messages, protect_tail_count=self.protect_last_n,
-            protect_tail_tokens=self.tail_token_budget,
-        )
+        pruned_count = 0
+        if ace is None:
+            messages, pruned_count = self._prune_old_tool_results(
+                messages, protect_tail_count=self.protect_last_n,
+                protect_tail_tokens=self.tail_token_budget,
+            )
         if pruned_count and not self.quiet_mode:
             logger.info("Pre-compression: pruned %d old tool result(s)", pruned_count)
 
@@ -1555,6 +1580,20 @@ The user has requested that this compaction PRIORITISE preserving all informatio
 
         # Use token-budget tail protection instead of fixed message count
         compress_end = self._find_tail_cut_by_tokens(messages, compress_start)
+        if ace:
+            active_index = next((i for i, m in enumerate(messages)
+                                 if m.get("_ace_active_request")), len(messages))
+            compress_end = min(compress_end, active_index)
+            # Leave room for the summary instructions, previous handoff and
+            # generation. Keep at least one whole group for the final guard.
+            max_source_chars = ace[1].effective_context_capacity * 2
+            source_chars = 0
+            for idx in range(compress_start, compress_end):
+                source_chars += len(self._serialize_for_summary([messages[idx]]))
+                if source_chars > max_source_chars and idx > compress_start:
+                    compress_end = idx
+                    break
+            compress_end = self._align_boundary_backward(messages, compress_end)
 
         if compress_start >= compress_end:
             return messages
@@ -1614,7 +1653,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         #           _last_summary_dropped_count for gateway hygiene to
         #           surface a warning.
         # Default is False (historical behavior).
-        if not summary and self.abort_on_summary_failure:
+        if not summary and (ace is not None or self.abort_on_summary_failure):
             n_skipped = compress_end - compress_start
             self._last_summary_dropped_count = 0  # nothing actually dropped
             self._last_summary_fallback_used = False

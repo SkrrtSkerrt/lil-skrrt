@@ -282,7 +282,7 @@ class TestPaginationBounds:
                 return MagicMock(exit_code=0, stdout="12")
             if command.startswith("head -c"):
                 return MagicMock(exit_code=0, stdout="line1\nline2\n")
-            if command.startswith("sed -n"):
+            if "sed -n" in command:
                 return MagicMock(exit_code=0, stdout="line1\n")
             if command.startswith("wc -l"):
                 return MagicMock(exit_code=0, stdout="2")
@@ -293,8 +293,9 @@ class TestPaginationBounds:
 
         assert result.error is None
         assert "     1|line1" in result.content
-        sed_commands = [cmd for cmd in commands if cmd.startswith("sed -n")]
-        assert sed_commands == ["sed -n '1,1p' 'notes.txt'"]
+        sed_commands = [cmd for cmd in commands if "sed -n" in cmd]
+        assert len(sed_commands) == 1
+        assert "sed -n '1,1p;1q' < 'notes.txt' | head -c " in sed_commands[0]
 
     def test_search_clamps_offset_and_limit_before_building_head_pipeline(self):
         env = MagicMock()
@@ -317,7 +318,7 @@ class TestPaginationBounds:
         assert result.files == ["a.py"]
         rg_commands = [cmd for cmd in commands if cmd.startswith("rg --files")]
         assert rg_commands
-        assert "| head -n 1" in rg_commands[0]
+        assert "| head -n 2" in rg_commands[0]
 
 
 # =========================================================================

@@ -1283,6 +1283,9 @@ def init_agent(
                 )
     agent._session_init_model_config["max_tokens"] = agent.max_tokens
 
+    from agent.context_budget import ContextSettings
+    agent._adaptive_context = ContextSettings.from_config(_agent_cfg.get("adaptive_context"))
+
     # Read explicit context_length override from model config
     if isinstance(_model_cfg, dict):
         _config_context_length = _model_cfg.get("context_length")

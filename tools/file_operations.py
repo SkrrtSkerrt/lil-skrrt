@@ -149,6 +149,9 @@ class ReadResult:
     dimensions: Optional[str] = None  # For images: "WIDTHxHEIGHT"
     error: Optional[str] = None
     similar_files: List[str] = field(default_factory=list)
+    not_found: Optional[bool] = None
+    is_directory: Optional[bool] = None
+    too_large: Optional[bool] = None
     
     def to_dict(self) -> dict:
         return {k: v for k, v in self.__dict__.items() if v is not None and v != []}
@@ -225,6 +228,9 @@ class SearchResult:
     truncated: bool = False
     error: Optional[str] = None
     
+    coverage: Optional[str] = None
+    next_offset: Optional[int] = None
+
     def to_dict(self) -> dict:
         result = {"total_count": self.total_count}
         if self.matches:
@@ -240,6 +246,10 @@ class SearchResult:
             result["truncated"] = True
         if self.error:
             result["error"] = self.error
+        if self.coverage is not None:
+            result["coverage"] = self.coverage
+        if self.next_offset is not None:
+            result["next_offset"] = self.next_offset
         return result
 
 
@@ -537,6 +547,8 @@ LINTERS_INPROC = {
 MAX_LINES = 2000
 MAX_LINE_LENGTH = 2000
 MAX_FILE_SIZE = 50 * 1024  # 50KB
+_RAW_READ_MAX_BYTES = 50 * 1024 * 1024
+_READ_PAGE_MAX_BYTES = 4 * 1024 * 1024
 DEFAULT_READ_OFFSET = 1
 DEFAULT_READ_LIMIT = 500
 DEFAULT_SEARCH_OFFSET = 0
@@ -547,7 +559,7 @@ def _coerce_int(value: Any, default: int) -> int:
     """Best-effort integer coercion for tool pagination inputs."""
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -564,7 +576,7 @@ def normalize_read_pagination(offset: Any = DEFAULT_READ_OFFSET,
     """
     from tools.tool_output_limits import get_max_lines
     max_lines = get_max_lines()
-    normalized_offset = max(1, _coerce_int(offset, DEFAULT_READ_OFFSET))
+    normalized_offset = _coerce_int(offset, DEFAULT_READ_OFFSET) or DEFAULT_READ_OFFSET
     normalized_limit = _coerce_int(limit, DEFAULT_READ_LIMIT)
     normalized_limit = max(1, min(normalized_limit, max_lines))
     return normalized_offset, normalized_limit
@@ -687,7 +699,9 @@ class ShellFileOperations(FileOperations):
         """Add line numbers to content in LINE_NUM|CONTENT format."""
         from tools.tool_output_limits import get_max_line_length
         max_line_length = get_max_line_length()
-        lines = content.split('\n')
+        if not content:
+            return ""
+        lines = content.removesuffix("\n").split("\n")
         numbered = []
         for i, line in enumerate(lines, start=start_line):
             # Truncate long lines
@@ -792,81 +806,94 @@ class ShellFileOperations(FileOperations):
         
         offset, limit = normalize_read_pagination(offset, limit)
         
-        # Check if file exists and get size (wc -c is POSIX, works on Linux + macOS)
-        stat_cmd = f"wc -c < {self._escape_shell_arg(path)} 2>/dev/null"
-        stat_result = self._exec(stat_cmd)
-        
+        quoted = self._escape_shell_arg(path)
+        directory = self._exec(f"test -d {quoted} && printf directory")
+        if directory.stdout.strip() == "directory":
+            if offset < 0:
+                return ReadResult(error="Directory listings use a positive offset.")
+            return self._read_directory(quoted, offset, limit)
+        if error := self._regular_file_error(path, quoted):
+            return error
+
+        stat_result = self._exec(f"wc -c < {quoted} 2>/dev/null")
         if stat_result.exit_code != 0:
-            # File not found - try to suggest similar files
-            return self._suggest_similar_files(path)
-        
-        stat_output = _strip_terminal_fence_leaks(stat_result.stdout)
-        try:
-            file_size = int(stat_output.strip())
-        except ValueError:
-            file_size = 0
-        
-        # Check if file is too large
-        if file_size > MAX_FILE_SIZE:
-            # Still try to read, but warn
-            pass
-        
-        # Images are never inlined — redirect to the vision tool
+            return ReadResult(error=f"Cannot read file: {path}")
+        file_size = _coerce_int(_strip_terminal_fence_leaks(stat_result.stdout).strip(), 0)
+
         if self._is_image(path):
             return ReadResult(
-                is_image=True,
-                is_binary=True,
-                file_size=file_size,
-                hint=(
-                    "Image file detected. Automatically redirected to vision_analyze tool. "
-                    "Use vision_analyze with this file path to inspect the image contents."
-                ),
+                is_image=True, is_binary=True, file_size=file_size,
+                hint="Use vision_analyze with this file path to inspect the image contents.",
             )
-        
-        # Read a sample to check for binary content
-        sample_cmd = f"head -c 1000 {self._escape_shell_arg(path)} 2>/dev/null"
-        sample_result = self._exec(sample_cmd)
-        sample_output = _strip_terminal_fence_leaks(sample_result.stdout)
-        
-        if self._is_likely_binary(path, sample_output):
+        sample = self._exec(f"head -c 1000 < {quoted} 2>/dev/null")
+        if sample.exit_code != 0:
+            return ReadResult(error=f"Cannot read file: {path}")
+        if self._is_likely_binary(path, _strip_terminal_fence_leaks(sample.stdout)):
             return ReadResult(
-                is_binary=True,
-                file_size=file_size,
-                error="Binary file - cannot display as text. Use appropriate tools to handle this file type."
+                is_binary=True, file_size=file_size,
+                error="Binary file - cannot display as text. Use appropriate tools to handle this file type.",
             )
-        
-        # Read with pagination using sed
-        end_line = offset + limit - 1
-        read_cmd = f"sed -n '{offset},{end_line}p' {self._escape_shell_arg(path)}"
-        read_result = self._exec(read_cmd)
-        
+
+        # awk counts the final line even when it has no terminating newline.
+        line_count = self._exec(f"awk 'END {{ print NR }}' < {quoted}")
+        if line_count.exit_code != 0:
+            return ReadResult(error=f"Cannot count lines for: {path}")
+        total_lines = _coerce_int(_strip_terminal_fence_leaks(line_count.stdout).strip(), 0)
+        tail = offset < 0
+        if tail:
+            offset = max(1, total_lines + offset + 1)
+        end_line = min(offset + limit - 1, total_lines) if tail else offset + limit - 1
+        if end_line < offset:
+            return ReadResult(file_size=file_size, total_lines=total_lines)
+
+        read_result = self._exec(
+            f"set -o pipefail; sed -n '{offset},{end_line}p;{end_line}q' < {quoted}"
+            f" | head -c {_READ_PAGE_MAX_BYTES + 1}"
+        )
+        content = _strip_terminal_fence_leaks(read_result.stdout)
+        if len(content.encode("utf-8", "replace")) > _READ_PAGE_MAX_BYTES:
+            return ReadResult(
+                error="This file range is too large. Read fewer lines with offset and limit.",
+                total_lines=total_lines, file_size=file_size,
+            )
         if read_result.exit_code != 0:
-            return ReadResult(error=f"Failed to read file: {read_result.stdout}")
-        read_output = _strip_terminal_fence_leaks(read_result.stdout)
-        
-        # Get total line count
-        wc_cmd = f"wc -l < {self._escape_shell_arg(path)}"
-        wc_result = self._exec(wc_cmd)
-        wc_output = _strip_terminal_fence_leaks(wc_result.stdout)
-        try:
-            total_lines = int(wc_output.strip())
-        except ValueError:
-            total_lines = 0
-        
-        # Check if truncated
+            return ReadResult(error=f"Cannot read file: {path}")
         truncated = total_lines > end_line
         hint = None
         if truncated:
             hint = f"Use offset={end_line + 1} to continue reading (showing {offset}-{end_line} of {total_lines} lines)"
-        
         return ReadResult(
-            content=self._add_line_numbers(read_output, offset),
-            total_lines=total_lines,
-            file_size=file_size,
-            truncated=truncated,
-            hint=hint
+            content=self._add_line_numbers(content, offset), total_lines=total_lines,
+            file_size=file_size, truncated=truncated, hint=hint,
         )
-    
+
+    def _regular_file_error(self, path: str, quoted: str) -> Optional[ReadResult]:
+        # Refuse special files before opening them, including FIFOs and devices.
+        if self._exec(f"test -f {quoted}").exit_code == 0:
+            return None
+        if self._exec(f"test -e {quoted} || test -L {quoted}").exit_code == 0:
+            return ReadResult(error=f"Cannot read '{path}': not a regular file.", not_found=False)
+        return self._suggest_similar_files(path)
+
+    def _read_directory(self, quoted: str, offset: int, limit: int) -> ReadResult:
+        # Use the selected backend so paths in remote sandboxes are resolved there.
+        last = offset + limit
+        listing = self._exec(
+            f"set -o pipefail; ls -A1pq -- {quoted}"
+            f" | sed -n '{offset},{last}p' | head -c {_READ_PAGE_MAX_BYTES + 1}"
+        )
+        content = _strip_terminal_fence_leaks(listing.stdout)
+        if len(content.encode("utf-8", "replace")) > _READ_PAGE_MAX_BYTES:
+            return ReadResult(error="Directory page is too large. Use a smaller limit.", is_directory=True)
+        if listing.exit_code != 0:
+            return ReadResult(error="Cannot list directory.", is_directory=True)
+        entries = content.splitlines()
+        truncated = len(entries) > limit
+        return ReadResult(
+            content="\n".join(entries[:limit]), is_directory=True, truncated=truncated,
+            hint=f"Use offset={last} to list the next entries." if truncated else None,
+        )
+
     def _suggest_similar_files(self, path: str) -> ReadResult:
         """Suggest similar files when the requested file is not found."""
         dir_path = os.path.dirname(path) or "."
@@ -916,41 +943,43 @@ class ShellFileOperations(FileOperations):
 
         return ReadResult(
             error=f"File not found: {path}",
-            similar_files=similar
+            similar_files=similar, not_found=True
         )
     
     def read_file_raw(self, path: str) -> ReadResult:
-        """Read the complete file content as a plain string.
-
-        No pagination, no line-number prefixes, no per-line truncation.
-        Uses cat so the full file is returned regardless of size.
-        """
+        """Read a complete text file for patching, within the raw transfer cap."""
         path = self._expand_path(path)
-        stat_cmd = f"wc -c < {self._escape_shell_arg(path)} 2>/dev/null"
-        stat_result = self._exec(stat_cmd)
-        if stat_result.exit_code != 0:
-            return self._suggest_similar_files(path)
-        stat_output = _strip_terminal_fence_leaks(stat_result.stdout)
-        try:
-            file_size = int(stat_output.strip())
-        except ValueError:
-            file_size = 0
+        quoted = self._escape_shell_arg(path)
+        if error := self._regular_file_error(path, quoted):
+            return error
+        stat = self._exec(f"wc -c < {quoted} 2>/dev/null")
+        if stat.exit_code != 0:
+            return ReadResult(error=f"Cannot read file: {path}", not_found=False)
+        file_size = _coerce_int(_strip_terminal_fence_leaks(stat.stdout).strip(), 0)
+        too_large = ReadResult(
+            error=f"File exceeds the {_RAW_READ_MAX_BYTES:,}-byte whole-file read limit. Use offset and limit.",
+            file_size=file_size, not_found=False, too_large=True,
+        )
+        if file_size > _RAW_READ_MAX_BYTES:
+            return too_large
         if self._is_image(path):
             return ReadResult(is_image=True, is_binary=True, file_size=file_size)
-        sample_result = self._exec(f"head -c 1000 {self._escape_shell_arg(path)} 2>/dev/null")
-        sample_output = _strip_terminal_fence_leaks(sample_result.stdout)
-        if self._is_likely_binary(path, sample_output):
+        sample = self._exec(f"head -c 1000 < {quoted} 2>/dev/null")
+        if sample.exit_code != 0:
+            return ReadResult(error=f"Cannot read file: {path}", not_found=False)
+        if self._is_likely_binary(path, _strip_terminal_fence_leaks(sample.stdout)):
             return ReadResult(
-                is_binary=True, file_size=file_size,
-                error="Binary file — cannot display as text."
+                is_binary=True, file_size=file_size, not_found=False,
+                error="Binary file — cannot display as text.",
             )
-        cat_result = self._exec(f"cat {self._escape_shell_arg(path)}")
-        if cat_result.exit_code != 0:
-            return ReadResult(error=f"Failed to read file: {cat_result.stdout}")
-        return ReadResult(
-            content=_strip_terminal_fence_leaks(cat_result.stdout),
-            file_size=file_size,
-        )
+        # Enforce the cap during the actual transfer even if the file grew after wc.
+        read = self._exec(f"head -c {_RAW_READ_MAX_BYTES + 1} < {quoted}")
+        if read.exit_code != 0:
+            return ReadResult(error=f"Cannot read file: {path}", not_found=False)
+        content = _strip_terminal_fence_leaks(read.stdout)
+        if len(content.encode("utf-8", "replace")) > _RAW_READ_MAX_BYTES:
+            return too_large
+        return ReadResult(content=content, file_size=file_size)
 
     def delete_file(self, path: str) -> WriteResult:
         """Delete a file via rm."""
@@ -969,8 +998,11 @@ class ShellFileOperations(FileOperations):
         for p in (src, dst):
             if _is_write_denied(p):
                 return WriteResult(error=f"Move denied: {p} is a protected path")
+        source = self._escape_shell_arg(src)
+        destination = self._escape_shell_arg(dst)
         result = self._exec(
-            f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}"
+            f"test ! -e {destination} && test ! -L {destination}"
+            f" && mv -n -- {source} {destination} && test ! -e {source} && test ! -L {source}"
         )
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to move {src} -> {dst}: {result.stdout}")
@@ -1696,7 +1728,7 @@ class ShellFileOperations(FileOperations):
         # explicit hidden-root searches.
         pagination_expr = ""
         if not has_hidden_path_ancestor:
-            pagination_expr = f" | tail -n +{offset + 1} | head -n {limit}"
+            pagination_expr = f" | tail -n +{offset + 1} | head -n {limit + 1}"
 
         cmd = f"find {self._escape_shell_arg(path)}{hidden_filter_expr} -type f -name {self._escape_shell_arg(search_pattern)} " \
               f"-printf '%T@ %p\\n' 2>/dev/null | sort -rn{pagination_expr}"
@@ -1733,12 +1765,13 @@ class ShellFileOperations(FileOperations):
                 if any(part not in {".", ".."} and part.startswith(".") for part in rel_parts):
                     continue
                 filtered_files.append(file_path)
-            files = filtered_files[offset:offset + limit]
-        # pagination for standard roots is already applied in shell
-
+            files = filtered_files[offset:offset + limit + 1]
+        # Legacy find pipelines can hide traversal errors; never claim exhaustiveness.
+        more = len(files) > limit
         return SearchResult(
-            files=files,
-            total_count=len(files)
+            files=files[:limit], total_count=len(files), truncated=more,
+            coverage="partial" if more else "unknown",
+            next_offset=offset + limit if more else None,
         )
 
     def _search_files_rg(self, pattern: str, path: str, limit: int, offset: int) -> SearchResult:
@@ -1756,32 +1789,35 @@ class ShellFileOperations(FileOperations):
         else:
             glob_pattern = pattern
 
-        fetch_limit = limit + offset
+        fetch_limit = limit + offset + 1
         # Try mtime-sorted first (rg 13+); fall back to unsorted if not supported.
         cmd_sorted = (
             f"rg --files --sortr=modified -g {self._escape_shell_arg(glob_pattern)} "
             f"{self._escape_shell_arg(path)} 2>/dev/null "
-            f"| head -n {fetch_limit}"
+            f"| head -n {fetch_limit}" ' ; (exit "${PIPESTATUS[0]}")'
         )
         result = self._exec(cmd_sorted, timeout=60)
         all_files = [f for f in result.stdout.strip().split('\n') if f]
 
-        if not all_files:
+        if not all_files and result.exit_code not in (0, 1):
             # --sortr may have failed on older rg; retry without it.
             cmd_plain = (
                 f"rg --files -g {self._escape_shell_arg(glob_pattern)} "
                 f"{self._escape_shell_arg(path)} 2>/dev/null "
-                f"| head -n {fetch_limit}"
+                f"| head -n {fetch_limit}" ' ; (exit "${PIPESTATUS[0]}")'
             )
             result = self._exec(cmd_plain, timeout=60)
             all_files = [f for f in result.stdout.strip().split('\n') if f]
 
         page = all_files[offset:offset + limit]
 
+        more = len(all_files) > offset + limit
+        if result.exit_code not in (0, 1, 141) and not page:
+            return SearchResult(error="File search failed.", coverage="unknown")
         return SearchResult(
-            files=page,
-            total_count=len(all_files),
-            truncated=len(all_files) >= fetch_limit,
+            files=page, total_count=len(all_files), truncated=more,
+            coverage=self._search_coverage(result.exit_code, offset, more),
+            next_offset=offset + limit if more else None,
         )
     
     def _search_content(self, pattern: str, path: str, file_glob: Optional[str],
@@ -1804,7 +1840,7 @@ class ShellFileOperations(FileOperations):
     def _search_with_rg(self, pattern: str, path: str, file_glob: Optional[str],
                         limit: int, offset: int, output_mode: str, context: int) -> SearchResult:
         """Search using ripgrep."""
-        cmd_parts = ["rg", "--line-number", "--no-heading", "--with-filename"]
+        cmd_parts = ["rg", "--sort", "path", "--line-number", "--no-heading", "--with-filename"]
         
         # Add context if requested
         if context > 0:
@@ -1820,85 +1856,8 @@ class ShellFileOperations(FileOperations):
         elif output_mode == "count":
             cmd_parts.append("-c")  # Count per file
         
-        # Add pattern and path
-        cmd_parts.append(self._escape_shell_arg(pattern))
-        cmd_parts.append(self._escape_shell_arg(path))
-        
-        # Fetch extra rows so we can report the true total before slicing.
-        # For context mode, rg emits separator lines ("--") between groups,
-        # so we grab generously and filter in Python.
-        fetch_limit = limit + offset + 200 if context > 0 else limit + offset
-        cmd_parts.extend(["|", "head", "-n", str(fetch_limit)])
-        
-        cmd = " ".join(cmd_parts)
-        result = self._exec(cmd, timeout=60)
-        
-        # rg exit codes: 0=matches found, 1=no matches, 2=error
-        if result.exit_code == 2 and not result.stdout.strip():
-            error_msg = result.stderr.strip() if hasattr(result, 'stderr') and result.stderr else "Search error"
-            return SearchResult(error=f"Search failed: {error_msg}", total_count=0)
-        
-        # Parse results based on output mode
-        if output_mode == "files_only":
-            all_files = [f for f in result.stdout.strip().split('\n') if f]
-            total = len(all_files)
-            page = all_files[offset:offset + limit]
-            return SearchResult(files=page, total_count=total)
-        
-        elif output_mode == "count":
-            counts = {}
-            for line in result.stdout.strip().split('\n'):
-                if ':' in line:
-                    parts = line.rsplit(':', 1)
-                    if len(parts) == 2:
-                        try:
-                            counts[parts[0]] = int(parts[1])
-                        except ValueError:
-                            pass
-            return SearchResult(counts=counts, total_count=sum(counts.values()))
-        
-        else:
-            # Parse content matches and context lines.
-            # rg match lines:   "file:lineno:content"  (colon separator)
-            # rg context lines: "file-lineno-content"   (dash separator)
-            # rg group seps:    "--"
-            # Note: on Windows, paths contain drive letters (e.g. C:\path),
-            # so naive split(":") breaks. Use regex to handle both platforms.
-            _match_re = re.compile(r'^([A-Za-z]:)?(.*?):(\d+):(.*)$')
-            matches = []
-            for line in result.stdout.strip().split('\n'):
-                if not line or line == "--":
-                    continue
-                
-                # Try match line first (colon-separated: file:line:content)
-                m = _match_re.match(line)
-                if m:
-                    matches.append(SearchMatch(
-                        path=(m.group(1) or '') + m.group(2),
-                        line_number=int(m.group(3)),
-                        content=m.group(4)[:500]
-                    ))
-                    continue
-                
-                # Try context line (dash-separated: file-line-content)
-                # Only attempt if context was requested to avoid false positives
-                if context > 0:
-                    parsed = _parse_search_context_line(line)
-                    if parsed:
-                        matches.append(SearchMatch(
-                            path=parsed[0],
-                            line_number=parsed[1],
-                            content=parsed[2][:500]
-                        ))
-            
-            total = len(matches)
-            page = matches[offset:offset + limit]
-            return SearchResult(
-                matches=page,
-                total_count=total,
-                truncated=total > offset + limit
-            )
-    
+        return self._search_content_page(cmd_parts, pattern, path, limit, offset, output_mode, context)
+
     def _search_with_grep(self, pattern: str, path: str, file_glob: Optional[str],
                           limit: int, offset: int, output_mode: str, context: int) -> SearchResult:
         """Fallback search using grep."""
@@ -1922,75 +1881,64 @@ class ShellFileOperations(FileOperations):
         elif output_mode == "count":
             cmd_parts.append("-c")
         
-        # Add pattern and path
-        cmd_parts.append(self._escape_shell_arg(pattern))
-        cmd_parts.append(self._escape_shell_arg(path))
-        
-        # Fetch generously so we can compute total before slicing
-        fetch_limit = limit + offset + (200 if context > 0 else 0)
-        cmd_parts.extend(["|", "head", "-n", str(fetch_limit)])
-        
-        cmd = " ".join(cmd_parts)
-        result = self._exec(cmd, timeout=60)
-        
-        # grep exit codes: 0=matches found, 1=no matches, 2=error
-        if result.exit_code == 2 and not result.stdout.strip():
-            error_msg = result.stderr.strip() if hasattr(result, 'stderr') and result.stderr else "Search error"
-            return SearchResult(error=f"Search failed: {error_msg}", total_count=0)
-        
-        if output_mode == "files_only":
-            all_files = [f for f in result.stdout.strip().split('\n') if f]
-            total = len(all_files)
-            page = all_files[offset:offset + limit]
-            return SearchResult(files=page, total_count=total)
-        
-        elif output_mode == "count":
-            counts = {}
-            for line in result.stdout.strip().split('\n'):
-                if ':' in line:
-                    parts = line.rsplit(':', 1)
-                    if len(parts) == 2:
-                        try:
-                            counts[parts[0]] = int(parts[1])
-                        except ValueError:
-                            pass
-            return SearchResult(counts=counts, total_count=sum(counts.values()))
-        
-        else:
-            # grep match lines:   "file:lineno:content" (colon)
-            # grep context lines: "file-lineno-content"  (dash)
-            # grep group seps:    "--"
-            # Note: on Windows, paths contain drive letters (e.g. C:\path),
-            # so naive split(":") breaks. Use regex to handle both platforms.
-            _match_re = re.compile(r'^([A-Za-z]:)?(.*?):(\d+):(.*)$')
-            matches = []
-            for line in result.stdout.strip().split('\n'):
-                if not line or line == "--":
-                    continue
-                
-                m = _match_re.match(line)
-                if m:
-                    matches.append(SearchMatch(
-                        path=(m.group(1) or '') + m.group(2),
-                        line_number=int(m.group(3)),
-                        content=m.group(4)[:500]
-                    ))
-                    continue
-                
-                if context > 0:
-                    parsed = _parse_search_context_line(line)
-                    if parsed:
-                        matches.append(SearchMatch(
-                            path=parsed[0],
-                            line_number=parsed[1],
-                            content=parsed[2][:500]
-                        ))
+        return self._search_content_page(cmd_parts, pattern, path, limit, offset, output_mode, context)
 
-            
-            total = len(matches)
-            page = matches[offset:offset + limit]
-            return SearchResult(
-                matches=page,
-                total_count=total,
-                truncated=total > offset + limit
-            )
+    @staticmethod
+    def _search_coverage(exit_code: int, offset: int, more: bool, clipped: bool = False) -> str:
+        if exit_code not in (0, 1, 141):
+            return "unknown"
+        if more:
+            return "partial"
+        if clipped or exit_code == 141:
+            return "unknown"
+        return "partial" if offset else "complete"
+
+    def _search_content_page(self, cmd_parts, pattern, path, limit, offset, output_mode, context):
+        fetch_limit = offset + limit + 1 + (200 if context > 0 and output_mode == "content" else 0)
+        cmd_parts.extend(["--", self._escape_shell_arg(pattern), self._escape_shell_arg(path)])
+        cmd = " ".join(cmd_parts) + f' 2>/dev/null | head -n {fetch_limit}'
+        result = self._exec(cmd + ' ; (exit "${PIPESTATUS[0]}")', timeout=60)
+        rows = result.stdout.split("\n")
+        if rows[-1] == "":
+            rows.pop()
+        if not rows and result.exit_code not in (0, 1):
+            return SearchResult(error="Search failed or could not finish. Check the pattern and path.",
+                                coverage="unknown")
+
+        files = []
+        counts = []
+        matches = []
+        unparsed = 0
+        for row in rows:
+            if output_mode == "files_only":
+                if row:
+                    files.append(row)
+            elif output_mode == "count":
+                name, separator, count = row.rpartition(":")
+                if separator and count.isascii() and count.isdigit():
+                    counts.append((name, int(count)))
+                elif row:
+                    unparsed += 1
+            elif row and row != "--":
+                matched = re.match(r"^([A-Za-z]:)?(.*?):(\d+):(.*)$", row)
+                if matched:
+                    matches.append(SearchMatch(
+                        path=(matched[1] or "") + matched[2], line_number=int(matched[3]),
+                        content=matched[4][:500],
+                    ))
+                elif context > 0 and (parsed := _parse_search_context_line(row)):
+                    matches.append(SearchMatch(path=parsed[0], line_number=parsed[1], content=parsed[2][:500]))
+                else:
+                    unparsed += 1
+
+        size = len(files or counts or matches)
+        more = size > offset + limit
+        # Context separators consume the raw row budget without proving another result exists.
+        clipped = len(rows) >= fetch_limit or bool(unparsed)
+        page = slice(offset, offset + limit)
+        return SearchResult(
+            files=files[page], counts=dict(counts[page]), matches=matches[page],
+            total_count=sum(count for _, count in counts) if output_mode == "count" else size,
+            truncated=more, next_offset=offset + limit if more else None,
+            coverage=self._search_coverage(result.exit_code, offset, more, clipped),
+        )

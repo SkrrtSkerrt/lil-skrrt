@@ -1133,6 +1133,20 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
         "Please provide a final response summarizing what you've found and accomplished so far, "
         "without calling any more tools."
     )
+    from agent.context_budget import agent_ollama_context, guarded_summary
+    if agent_ollama_context(agent) is not None:
+        history = [
+            {k: v for k, v in message.items() if k in {"role", "content", "tool_calls", "tool_call_id", "name"}}
+            for message in messages
+        ]
+        if agent._cached_system_prompt:
+            history.insert(0, {"role": "system", "content": agent._cached_system_prompt})
+        history.append({"role": "user", "content": summary_request})
+        response = guarded_summary(agent, history, 2048)
+        if response is not None and response.choices[0].message.content:
+            return agent._strip_think_blocks(response.choices[0].message.content).strip()
+        return "I reached the iteration limit. Completed work remains in the session."
+
     messages.append({"role": "user", "content": summary_request})
 
     try:
@@ -1374,7 +1388,7 @@ def cleanup_task_resources(agent, task_id: str) -> None:
 
 
 
-def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=None):
+def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=None, strict_tool_arguments=False):
     """Streaming variant of _interruptible_api_call for real-time token delivery.
 
     Handles all three api_modes:
@@ -1775,7 +1789,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                         # and kill the session.  _repair_tool_call_arguments
                         # returns "{}" for unrepairable args, which is far
                         # better than a crashed session.
-                        repaired = _repair_tool_call_arguments(arguments, tool_name)
+                        repaired = "{}" if strict_tool_arguments else _repair_tool_call_arguments(arguments, tool_name)
                         if repaired != "{}":
                             # Successfully repaired — use the fixed args
                             arguments = repaired
@@ -1792,7 +1806,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                     ),
                 ))
 
-        effective_finish_reason = finish_reason or "stop"
+        effective_finish_reason = finish_reason or ("length" if strict_tool_arguments else "stop")
         if has_truncated_tool_args:
             effective_finish_reason = "length"
 
@@ -2261,10 +2275,12 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                     f"({_name_str}); the action was not executed. "
                     f"Ask me to retry if you want to continue."
                 )
-                _partial_text = (_partial_text or "") + _warn
+                if not strict_tool_arguments:
+                    _partial_text = (_partial_text or "") + _warn
                 # Fire as streaming delta so the user sees it immediately.
                 try:
-                    agent._fire_stream_delta(_warn)
+                    if not strict_tool_arguments:
+                        agent._fire_stream_delta(_warn)
                 except Exception:
                     pass
                 logger.warning(

@@ -126,6 +126,8 @@ def maybe_persist_tool_result(
     env=None,
     config: BudgetConfig = DEFAULT_BUDGET,
     threshold: int | float | None = None,
+    *,
+    preserve_on_failure: bool = False,
 ) -> str:
     """Layer 2: persist oversized result into the sandbox, return preview + path.
 
@@ -166,6 +168,9 @@ def maybe_persist_tool_result(
                 return _build_persisted_message(preview, has_more, len(content), remote_path)
         except Exception as exc:
             logger.warning("Sandbox write failed for %s: %s", tool_use_id, exc)
+
+    if preserve_on_failure:
+        return content
 
     logger.info(
         "Inline-truncating large tool result: %s (%d chars, no sandbox write)",

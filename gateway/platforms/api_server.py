@@ -54,6 +54,14 @@ from gateway.platforms.base import (
 
 logger = logging.getLogger(__name__)
 
+
+def _chat_finish_reason(result):
+    if result.get("partial"):
+        return "length"
+    if result.get("failed") or result.get("interrupted") or result.get("completed") is False:
+        return "error"
+    return "stop"
+
 API_SERVER_ADAPTER_KEY = web.AppKey("api_server_adapter", object) if AIOHTTP_AVAILABLE else "api_server_adapter"
 
 # Default settings
@@ -1354,15 +1362,7 @@ class APIServerAdapter(BasePlatformAdapter):
         completed = bool(result.get("completed", True))
         err_msg = result.get("error")
 
-        # Decide finish_reason. OpenAI uses "length" for truncation, "stop"
-        # for normal completion, and downstream SDKs accept "error" / custom
-        # codes. See issue #22496.
-        if is_partial and err_msg and "truncat" in err_msg.lower():
-            finish_reason = "length"
-        elif is_failed or (not completed and err_msg):
-            finish_reason = "error"
-        else:
-            finish_reason = "stop"
+        finish_reason = _chat_finish_reason(result)
 
         response_headers = {
             "X-Lil-Skrrt-Session-Id": result.get("session_id", session_id),
@@ -1470,6 +1470,8 @@ class APIServerAdapter(BasePlatformAdapter):
             await response.write(f"data: {json.dumps(role_chunk)}\n\n".encode())
             last_activity = time.monotonic()
 
+            sent_content = False
+
             # Helper — route a queue item to the correct SSE event.
             async def _emit(item):
                 """Write a single queue item to the SSE stream.
@@ -1481,12 +1483,14 @@ class APIServerAdapter(BasePlatformAdapter):
                 conversation history.  See #6972 for the original event,
                 #16588 for the ``toolCallId``/``status`` lifecycle fields.
                 """
+                nonlocal sent_content
                 if isinstance(item, tuple) and len(item) == 2 and item[0] == "__tool_progress__":
                     event_data = json.dumps(item[1])
                     await response.write(
                         f"event: hermes.tool.progress\ndata: {event_data}\n\n".encode()
                     )
                 else:
+                    sent_content = True
                     content_chunk = {
                         "id": completion_id, "object": "chat.completion.chunk",
                         "created": created, "model": model,
@@ -1522,7 +1526,8 @@ class APIServerAdapter(BasePlatformAdapter):
 
                 last_activity = await _emit(delta)
 
-            # Get usage from completed agent
+            # Get usage and completion status from the agent
+            result = {"failed": True}
             usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
             try:
                 result, agent_usage = await agent_task
@@ -1530,11 +1535,16 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception as exc:
                 logger.warning("Agent task %s failed, usage data lost: %s", completion_id, exc)
 
+            if not sent_content:
+                remaining_text = result.get("final_response") or result.get("error")
+                if remaining_text:
+                    await _emit(remaining_text)
+
             # Finish chunk
             finish_chunk = {
                 "id": completion_id, "object": "chat.completion.chunk",
                 "created": created, "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": _chat_finish_reason(result)}],
                 "usage": {
                     "prompt_tokens": usage.get("input_tokens", 0),
                     "completion_tokens": usage.get("output_tokens", 0),

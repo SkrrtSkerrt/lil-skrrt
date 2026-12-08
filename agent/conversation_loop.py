@@ -31,6 +31,11 @@ from agent.anthropic_adapter import _is_oauth_token
 from agent.auxiliary_client import set_runtime_main
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.display import KawaiiSpinner
+from agent.context_budget import (
+    agent_ollama_context, apply_ollama_reasoning, apply_output_budget, assess_budget, classify_truncation,
+    continuation_suffix, positive_int, probe_ollama_allocation, prompt_usage, request_tokens, requested_context,
+    structured_format, tool_signature, valid_structured_output, valid_tool_batch,
+)
 from agent.error_classifier import FailoverReason, classify_api_error
 from agent.iteration_budget import IterationBudget
 from agent.memory_manager import build_memory_context_block
@@ -393,7 +398,8 @@ def run_conversation(
     agent.iteration_budget = IterationBudget(agent.max_iterations)
 
     # Log conversation turn start for debugging/observability
-    _preview_text = _summarize_user_message_for_log(user_message)
+    ace_metadata = agent_ollama_context(agent)
+    _preview_text = "[ACE task input]" if ace_metadata is not None else _summarize_user_message_for_log(user_message)
     _msg_preview = (_preview_text[:80] + "...") if len(_preview_text) > 80 else _preview_text
     _msg_preview = _msg_preview.replace("\n", " ")
     logger.info(
@@ -494,6 +500,7 @@ def run_conversation(
         _restore_or_build_system_prompt(agent, system_message, conversation_history)
 
     active_system_prompt = agent._cached_system_prompt
+    ace_settings = getattr(agent, "_adaptive_context", None)
 
     # ── Preflight context compression ──
     # Before entering the main loop, check if the loaded conversation
@@ -503,7 +510,8 @@ def run_conversation(
     # than waiting for an API error (which might be caught as a non-retryable
     # 4xx and abort the request entirely).
     if (
-        agent.compression_enabled
+        ace_metadata is None
+        and agent.compression_enabled
         and len(messages) > agent.context_compressor.protect_first_n
                             + agent.context_compressor.protect_last_n + 1
     ):
@@ -609,6 +617,17 @@ def run_conversation(
     truncated_tool_call_retries = 0
     truncated_response_parts: List[str] = []
     compression_attempts = 0
+    ace_compression_attempts = 0
+    ace_recovery_attempts = 0
+    ace_previous_input = None
+    ace_reserve = 0
+    ace_reasoning_override = None
+    ace_continuation = None
+    ace_calibration = {}
+    ace_identity = None
+    ace_completed_tools = set()
+    ace_completed_ids = set()
+    ace_failed_probes = set()
     _turn_exit_reason = "unknown"  # Diagnostic: why the loop ended
 
     # Per-turn file-mutation verifier state.  Keyed by resolved path;
@@ -819,6 +838,7 @@ def run_conversation(
         api_messages = []
         for idx, msg in enumerate(messages):
             api_msg = msg.copy()
+            api_msg.pop("_ace_active_request", None)
 
             # Inject ephemeral context into the current turn's user message.
             # Sources: memory manager prefetch + plugin pre_llm_call hooks
@@ -964,8 +984,8 @@ def run_conversation(
             api_messages, tools=agent.tools or None
         )
 
-        _runtime_context_error = _ollama_context_limit_error(
-            agent, approx_request_tokens
+        _runtime_context_error = None if ace_metadata is not None else (
+            _ollama_context_limit_error(agent, approx_request_tokens)
         )
         if _runtime_context_error:
             final_response = _runtime_context_error
@@ -1080,6 +1100,7 @@ def run_conversation(
                 except Exception:
                     pass  # Never let rate guard break the agent loop
 
+            ace_budget = None
             try:
                 agent._reset_stream_delivery_tracking()
                 api_kwargs = agent._build_api_kwargs(api_messages)
@@ -1169,7 +1190,129 @@ def run_conversation(
                     if isinstance(getattr(agent, "client", None), Mock):
                         _use_streaming = False
 
-                if _use_streaming:
+                ace_model = api_kwargs.get("model") or agent.model
+                ace_metadata = agent_ollama_context(agent, ace_model)
+                if ace_metadata is not None:
+                    if ace_continuation:
+                        api_kwargs["messages"] = [*api_kwargs["messages"], *ace_continuation]
+                    identity = (agent.base_url, ace_model)
+                    if identity != ace_identity:
+                        ace_identity = identity
+                        ace_reserve = 0
+                        ace_reasoning_override = None
+                        ace_previous_input = None
+                    apply_ollama_reasoning(
+                        api_kwargs, ace_metadata, config=agent.reasoning_config,
+                        override=ace_reasoning_override,
+                    )
+                    factor = ace_calibration.get(identity, 1.0)
+                    raw_estimate = request_tokens(api_kwargs)
+                    budget_inputs = dict(
+                        model=ace_model, provider=agent.provider,
+                        configured=agent._config_context_length,
+                        requested_context=requested_context(api_kwargs),
+                        estimated_input=int(raw_estimate * factor),
+                        output_limit=api_kwargs.get("max_completion_tokens", api_kwargs.get("max_tokens")),
+                        reclaimed_reserve=ace_reserve,
+                        calibrated=factor > 1,
+                    )
+                    ace_budget = assess_budget(ace_settings, ace_metadata, **budget_inputs)
+                    if (ace_budget.compression_required and ace_metadata.runtime is None
+                            and identity not in ace_failed_probes):
+                        ace_metadata = probe_ollama_allocation(agent, ace_metadata, ace_model)
+                        ace_budget = assess_budget(ace_settings, ace_metadata, **budget_inputs)
+                        if ace_metadata.runtime is None:
+                            ace_failed_probes.add(identity)
+                    if ace_metadata.runtime is not None:
+                        # A verified runner can expire between tool steps. Only
+                        # suppress repeat probes while the same outage persists.
+                        ace_failed_probes.discard(identity)
+                    logger.info("ACE_BUDGET_CHECK %s", ace_budget)
+                    stagnated = False
+                    if ace_previous_input is not None:
+                        reclaimed = ace_previous_input - ace_budget.estimated_input_tokens
+                        stagnated = reclaimed <= 0
+                        logger.info("%s tokens_before=%d tokens_after=%d tokens_reclaimed=%d attempt=%d required_reclamation=%d",
+                                    "ACE_NO_PROGRESS" if stagnated else "ACE_COMPRESSION_COMPLETED",
+                                    ace_previous_input, ace_budget.estimated_input_tokens, reclaimed,
+                                    ace_compression_attempts, ace_budget.required_tokens_to_reclaim)
+                        ace_previous_input = None
+                        if not stagnated:
+                            agent._emit_status(f"[ACE] Reclaimed about {reclaimed:,} context tokens")
+                    if ace_budget.compression_required:
+                        logger.info("ACE_CONTEXT_PRESSURE utilisation=%.3f reclaim=%d",
+                                    ace_budget.context_utilisation, ace_budget.required_tokens_to_reclaim)
+                        if (not stagnated and agent.compression_enabled
+                                and ace_compression_attempts < ace_settings.max_compression_attempts
+                                and not agent._interrupt_requested):
+                            _stop_spinner()
+                            ace_compression_attempts += 1
+                            ace_previous_input = ace_budget.estimated_input_tokens
+                            logger.info("ACE_COMPRESSION_STARTED attempt=%d", ace_compression_attempts)
+                            agent._emit_status("[ACE] Reclaiming context before generation")
+                            from agent.conversation_compression import adaptive_compress_context
+                            ace_session_id = agent.session_id
+                            revised, prompt = adaptive_compress_context(
+                                agent, messages, system_message, effective_task_id, ace_budget,
+                                current_turn_user_idx,
+                            )
+                            if revised is not messages:
+                                messages, active_system_prompt = revised, prompt
+                                current_turn_user_idx = next((
+                                    i for i, msg in enumerate(messages)
+                                    if msg.get("_ace_active_request")
+                                ), -1)
+                                agent._persist_user_message_idx = current_turn_user_idx
+                                if agent.session_id != ace_session_id:
+                                    conversation_history = None
+                                agent._session_messages = messages
+                                restart_with_compressed_messages = True
+                                break
+                            logger.info("ACE_COMPRESSION_FAILED attempt=%d", ace_compression_attempts)
+                            ace_previous_input = None
+                        if not ace_reserve:
+                            ace_budget = assess_budget(
+                                ace_settings, ace_metadata, **budget_inputs, allow_smaller=True,
+                            )
+                        if ace_budget.compression_required and not agent._interrupt_requested:
+                            _stop_spinner()
+                            error = (
+                                "[ACE] The protected context leaves too little generation space "
+                                f"({ace_budget.estimated_input_tokens:,} estimated input tokens, "
+                                f"{ace_budget.effective_context_capacity:,} effective context). "
+                                "Reduce the input or enabled tools, or switch to a model with "
+                                "a larger verified Ollama allocation."
+                            )
+                            logger.info("ACE_RECOVERY_EXHAUSTED reason=context_pressure")
+                            agent._emit_status(error)
+                            partial = "".join(truncated_response_parts)
+                            if partial:
+                                messages.append({"role": "assistant", "content": partial, "finish_reason": "length"})
+                            agent._persist_session(messages, conversation_history)
+                            agent._cleanup_task_resources(effective_task_id)
+                            return {
+                                "final_response": partial or error, "messages": messages,
+                                "api_calls": api_call_count - 1, "completed": False,
+                                "partial": bool(partial), "failed": True, "error": error,
+                                "turn_exit_reason": "ace_context_pressure",
+                            }
+                    apply_output_budget(api_kwargs, ace_budget)
+                    if ace_budget.effective_output_tokens != budget_inputs["output_limit"]:
+                        logger.info("ACE_OUTPUT_BUDGET_ADJUSTED output=%d", ace_budget.effective_output_tokens)
+                    ace_format = structured_format(api_kwargs)
+                    if ace_continuation or ace_format:
+                        # Verify continuation boundaries or JSON before emitting.
+                        _use_streaming = False
+                if agent._interrupt_requested:
+                    _stop_spinner()
+                    interrupted = True
+                    break
+
+                if _use_streaming and ace_budget is not None:
+                    response = agent._interruptible_streaming_api_call(
+                        api_kwargs, on_first_delta=_stop_spinner, strict_tool_arguments=True,
+                    )
+                elif _use_streaming:
                     response = agent._interruptible_streaming_api_call(
                         api_kwargs, on_first_delta=_stop_spinner
                     )
@@ -1408,6 +1551,27 @@ def run_conversation(
                             )
                     continue  # Retry the API call
 
+                if ace_budget is not None:
+                    if agent._interrupt_requested:
+                        streamed = getattr(agent, "_current_streamed_assistant_text", "")
+                        if streamed and not ace_continuation:
+                            truncated_response_parts.append(streamed)
+                        interrupted = True
+                        break
+                    ace_usage = getattr(response, "usage", None)
+                    ace_prompt = prompt_usage(ace_usage)
+                    ace_completion = positive_int(getattr(ace_usage, "completion_tokens", None))
+                    if ace_prompt:
+                        ace_calibration[identity] = max(factor, ace_prompt / raw_estimate)
+                        agent.context_compressor.update_from_response({
+                            "prompt_tokens": ace_prompt, "completion_tokens": ace_completion or 0,
+                        })
+                    reasoning_details = getattr(ace_usage, "completion_tokens_details", None)
+                    logger.info("ACE_USAGE estimated_prompt=%d actual_prompt=%s completion=%s reasoning=%s",
+                                ace_budget.estimated_input_tokens, ace_prompt, ace_completion,
+                                getattr(reasoning_details, "reasoning_tokens", None))
+
+                ace_suspicious = False
                 # Check finish_reason before proceeding
                 if agent.api_mode == "codex_responses":
                     status = getattr(response, "status", None)
@@ -1444,6 +1608,127 @@ def run_conversation(
                             force=True,
                         )
                         finish_reason = "length"
+                        ace_suspicious = True
+
+                if ace_budget is not None:
+                    ace_calls = assistant_message.tool_calls or []
+                    existing_ids = ace_completed_ids | {
+                        m.get("tool_call_id") for m in messages if m.get("role") == "tool"
+                    }
+                    invalid_tools = bool(ace_calls and not valid_tool_batch(
+                        ace_calls, api_kwargs.get("tools") or [], existing_ids,
+                    ))
+                    invalid_output = bool(
+                        ace_format and not ace_calls and (
+                            finish_reason != "stop" or not valid_structured_output(
+                                agent._strip_think_blocks(assistant_message.content or ""), ace_format,
+                            )
+                        )
+                    )
+                    ambiguous_replay = bool(
+                        ace_recovery_attempts and ace_calls and not invalid_tools
+                        and any(tool_signature(call) in ace_completed_tools for call in ace_calls)
+                    )
+                    if (finish_reason in {"length", "content_filter"} or invalid_tools or invalid_output or ambiguous_replay
+                            or (ace_continuation and (ace_calls or not assistant_message.content))):
+                        raw = assistant_message.content or ""
+                        visible = agent._strip_think_blocks(raw)
+                        separate = assistant_message.reasoning or (
+                            assistant_message.provider_data or {}
+                        ).get("reasoning_content")
+                        dropped_tools = getattr(response, "_dropped_tool_names", None)
+                        kind = classify_truncation(
+                            budget=ace_budget, prompt=ace_prompt, completion=ace_completion,
+                            interrupted=getattr(response, "id", None) == PARTIAL_STREAM_STUB_ID,
+                            tool_calls=bool(ace_calls or dropped_tools), invalid_tools=invalid_tools or (invalid_output and finish_reason == "stop"),
+                            reasoning_only=bool((separate or raw != visible) and not visible.strip()),
+                            suspicious=ace_suspicious,
+                        )
+                        if ambiguous_replay:
+                            kind = "AMBIGUOUS_TOOL_REPLAY"
+                        logger.info("ACE_TRUNCATION_CLASSIFIED classification=%s", kind)
+                        previous = "".join(truncated_response_parts)
+                        segment = continuation_suffix(previous, visible)
+                        if segment and not ace_calls and not ace_format:
+                            truncated_response_parts.append(segment)
+                            if ace_continuation:
+                                agent._fire_stream_delta(segment)
+                        ace_recovery_attempts += 1
+                        can_retry = (ace_recovery_attempts <= ace_settings.max_recovery_attempts
+                                     and not ambiguous_replay and finish_reason != "content_filter")
+                        if kind == "REASONING_BUDGET_EXHAUSTED":
+                            reduced = ace_metadata.reduced_reasoning
+                            configured_effort = api_kwargs.get("reasoning_effort") or (
+                                api_kwargs.get("extra_body") or {}
+                            ).get("reasoning_effort")
+                            if reduced and ace_reasoning_override is None and configured_effort != reduced:
+                                ace_reasoning_override = reduced
+                            else:
+                                can_retry = False
+                                agent._emit_status("[ACE] No further supported Ollama thinking adjustment is available")
+                        if kind == "CONTEXT_SATURATED" or (
+                            ace_prompt and ace_completion
+                            and ace_prompt + ace_completion >= ace_budget.effective_context_capacity - 1
+                        ):
+                            ace_reserve = max(ace_reserve, ace_budget.safety_margin)
+                        if previous and not segment.strip() and not ace_calls and not dropped_tools:
+                            logger.info("ACE_NO_PROGRESS recovery_attempt=%d", ace_recovery_attempts)
+                            can_retry = False
+                        if ace_continuation and (ace_calls or dropped_tools):
+                            # A visible response is already in progress. A new action
+                            # at this boundary could duplicate completed work.
+                            can_retry = False
+                        if can_retry and not agent._interrupt_requested:
+                            if ace_recovery_attempts == 1:
+                                agent._emit_status(f"[ACE] Recovering incomplete generation ({kind})")
+                            logger.info("ACE_RECOVERY_STARTED classification=%s attempt=%d",
+                                        kind, ace_recovery_attempts)
+                            accumulated = "".join(truncated_response_parts)
+                            if accumulated:
+                                outline = accumulated[:400] if len(accumulated) > 2400 else ""
+                                ace_continuation = [
+                                    {"role": "assistant", "content": accumulated[-2400:]},
+                                    {"role": "user", "content": (
+                                        "Continue from the end of the preceding assistant response. "
+                                        "Write only the remainder, keep the original format, and finish "
+                                        "the answer without repeating sections or performing actions."
+                                        + (f" The opening already delivered was: {outline}" if outline else "")
+                                    )},
+                                ]
+                            _stop_spinner()
+                            restart_with_length_continuation = True
+                            break
+                        if agent._interrupt_requested:
+                            interrupted = True
+                            break
+                        partial = "".join(truncated_response_parts)
+                        if partial:
+                            messages.append({"role": "assistant", "content": partial, "finish_reason": "length"})
+                        logger.info("ACE_RECOVERY_EXHAUSTED classification=%s", kind)
+                        agent._persist_session(messages, conversation_history)
+                        agent._cleanup_task_resources(effective_task_id)
+                        return {
+                            "final_response": partial or None, "messages": messages,
+                            "api_calls": api_call_count, "completed": False, "partial": True,
+                            "turn_exit_reason": "ace_recovery_exhausted",
+                            "error": f"Response remained truncated ({kind}). Completed work was preserved.",
+                        }
+                    if (ace_continuation or ace_format) and assistant_message.content:
+                        assistant_message.content = agent._strip_think_blocks(assistant_message.content)
+                        if ace_continuation:
+                            assistant_message.content = continuation_suffix(
+                                "".join(truncated_response_parts), assistant_message.content,
+                            )
+                        agent._fire_stream_delta(assistant_message.content)
+                    if ace_calls:
+                        ace_completed_ids.update(call.id for call in ace_calls)
+                        ace_completed_tools.update(tool_signature(call) for call in ace_calls)
+                    if ace_recovery_attempts and (ace_calls or assistant_message.content):
+                        logger.info("ACE_RECOVERY_COMPLETED attempts=%d", ace_recovery_attempts)
+                        agent._emit_status("[ACE] Response recovery completed")
+                    ace_recovery_attempts = 0
+                    ace_reserve = 0
+                    ace_reasoning_override = None
 
                 if finish_reason == "length":
                     if getattr(response, "id", "") == PARTIAL_STREAM_STUB_ID:
@@ -1802,6 +2087,10 @@ def run_conversation(
                 break  # Success, exit retry loop
 
             except InterruptedError:
+                if ace_budget is not None and not ace_continuation:
+                    streamed = getattr(agent, "_current_streamed_assistant_text", "")
+                    if streamed:
+                        truncated_response_parts.append(streamed)
                 if thinking_spinner:
                     thinking_spinner.stop("")
                     thinking_spinner = None
@@ -2092,6 +2381,21 @@ def run_conversation(
                     classified.retryable, classified.should_compress,
                     classified.should_rotate_credential, classified.should_fallback,
                 )
+
+                if ace_budget is not None and (
+                    classified.reason == FailoverReason.context_overflow or status_code == 413
+                ):
+                    if ace_reserve >= ace_budget.effective_context_capacity:
+                        failed = True
+                        _turn_exit_reason = "ace_backend_context_rejected"
+                        break
+                    if ace_reserve:
+                        ace_reserve *= 2
+                    else:
+                        ace_reserve = ace_budget.safety_margin
+                    logger.info("ACE_CONTEXT_PRESSURE backend_rejected=true reserve=%d", ace_reserve)
+                    restart_with_length_continuation = True
+                    break
 
                 recovered_with_pool, has_retried_429 = agent._recover_with_credential_pool(
                     status_code=status_code,
@@ -3133,6 +3437,8 @@ def run_conversation(
             continue
 
         if restart_with_length_continuation:
+            if ace_metadata is not None:
+                continue
             # Progressively boost the output token budget on each retry.
             # Retry 1 → 2× base, retry 2 → 3× base, capped at 32 768.
             # Applies to all providers via _ephemeral_max_output_tokens.
@@ -3635,7 +3941,7 @@ def run_conversation(
                         messages, tools=agent.tools or None
                     )
 
-                if agent.compression_enabled and _compressor.should_compress(_real_tokens):
+                if ace_metadata is None and agent.compression_enabled and _compressor.should_compress(_real_tokens):
                     agent._safe_print("  ⟳ compacting context…")
                     messages, active_system_prompt = agent._compress_context(
                         messages, system_message,
@@ -3960,6 +4266,9 @@ def run_conversation(
                 final_response = agent._strip_think_blocks(final_response).strip()
                 
                 final_msg = agent._build_assistant_message(assistant_message, finish_reason)
+                if ace_continuation:
+                    final_msg["content"] = final_response
+                    ace_continuation = None
 
                 # Pop thinking-only prefill and empty-response retry
                 # scaffolding before appending the final response.  These
@@ -4040,7 +4349,14 @@ def run_conversation(
                 messages.append({"role": "assistant", "content": final_response})
                 break
     
-    if final_response is None and (
+    if (ace_continuation or (interrupted and ace_metadata is not None)) and truncated_response_parts:
+        final_response = "".join(truncated_response_parts)
+        messages.append({"role": "assistant", "content": final_response, "finish_reason": "length"})
+        failed = True
+        _turn_exit_reason = "ace_recovery_incomplete"
+        logger.info("ACE_RECOVERY_EXHAUSTED reason=turn_ended")
+
+    if final_response is None and not interrupted and (
         api_call_count >= agent.max_iterations
         or agent.iteration_budget.remaining <= 0
     ):
@@ -4098,6 +4414,7 @@ def run_conversation(
         final_response is not None
         and api_call_count < agent.max_iterations
         and not failed
+        and not interrupted
     )
 
     # Save trajectory if enabled.  ``user_message`` may be a multimodal
@@ -4250,9 +4567,11 @@ def run_conversation(
         "messages": messages,
         "api_calls": api_call_count,
         "completed": completed,
+        **({"error": "Response remained truncated during recovery"}
+           if _turn_exit_reason == "ace_recovery_incomplete" else {}),
         "turn_exit_reason": _turn_exit_reason,
         "failed": failed,
-        "partial": False,  # True only when stopped due to invalid tool calls
+        "partial": _turn_exit_reason == "ace_recovery_incomplete",
         "interrupted": interrupted,
         "response_transformed": _response_transformed,
         "response_previewed": getattr(agent, "_response_was_previewed", False),

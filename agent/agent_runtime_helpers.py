@@ -1370,6 +1370,10 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
     # actual context window is resolved via get_model_context_length()
     # instead of inheriting the stale value from the previous model.
     agent._config_context_length = None
+    agent._ollama_num_ctx = None
+    agent._ephemeral_max_output_tokens = None
+    from agent.context_budget import invalidate_ollama_metadata
+    invalidate_ollama_metadata()
 
     # ── Swap core runtime fields ──
     agent.model = new_model

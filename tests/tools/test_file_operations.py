@@ -307,7 +307,7 @@ def file_ops(mock_env):
 class TestShellFileOpsHelpers:
     def test_normalize_read_pagination_clamps_invalid_values(self):
         assert normalize_read_pagination(offset=0, limit=0) == (1, 1)
-        assert normalize_read_pagination(offset=-10, limit=-5) == (1, 1)
+        assert normalize_read_pagination(offset=-10, limit=-5) == (-10, 1)
         assert normalize_read_pagination(offset="bad", limit="bad") == (1, 500)
         assert normalize_read_pagination(offset=2, limit=999999) == (2, 2000)
 
@@ -395,7 +395,7 @@ class TestShellFileOpsHelpers:
                 return {"output": "12\n", "returncode": 0}
             if command.startswith("head -c"):
                 return {"output": "print('ok')\n", "returncode": 0}
-            if command.startswith("sed -n"):
+            if "sed -n" in command:
                 return {"output": leaked, "returncode": 0}
             if command.startswith("wc -l"):
                 return {"output": "1\n", "returncode": 0}
@@ -421,9 +421,9 @@ class TestShellFileOpsHelpers:
         def side_effect(command, **kwargs):
             if command.startswith("wc -c"):
                 return {"output": "6\n", "returncode": 0}
-            if command.startswith("head -c"):
+            if command.startswith("head -c 1000 "):
                 return {"output": "alpha\n", "returncode": 0}
-            if command.startswith("cat "):
+            if command.startswith("head -c"):
                 return {"output": leaked, "returncode": 0}
             return {"output": "", "returncode": 0}
 

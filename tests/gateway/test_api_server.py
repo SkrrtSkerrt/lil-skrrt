@@ -744,6 +744,28 @@ class TestChatCompletionsEndpoint:
                 assert "Hello!" in body
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("flags", "reason"), [
+        ({"completed": True}, "stop"),
+        ({"completed": False, "partial": True}, "length"),
+        ({"completed": False, "interrupted": True}, "error"),
+    ])
+    async def test_stream_emits_agent_completion_status(self, adapter, flags, reason):
+        async def run(**kwargs):
+            kwargs["stream_delta_callback"]("Some text")
+            return {"final_response": "Some text", **flags}, {}
+
+        async with TestClient(TestServer(_create_app(adapter))) as cli:
+            with patch.object(adapter, "_run_agent", side_effect=run):
+                response = await cli.post("/v1/chat/completions", json={
+                    "model": "test", "stream": True,
+                    "messages": [{"role": "user", "content": "hi"}],
+                })
+                body = await response.text()
+        assert body.count("Some text") == 1
+        assert f'"finish_reason": "{reason}"' in body
+        assert "data: [DONE]" in body
+
+    @pytest.mark.asyncio
     async def test_stream_string_false_returns_json_completion(self, adapter):
         """Quoted false must not route chat completions into SSE mode."""
         mock_result = {

@@ -878,6 +878,14 @@ DEFAULT_CONFIG = {
         },
     },
 
+    "adaptive_context": {
+        "enabled": True,
+        "preferred_output_tokens": 8192,
+        "minimum_output_tokens": 2048,
+        "safety_margin_tokens": 2048,
+        "max_compression_attempts": 3,
+        "max_recovery_attempts": 5,
+    },
     "compression": {
         "enabled": True,
         "threshold": 0.50,            # compress when context usage exceeds this ratio

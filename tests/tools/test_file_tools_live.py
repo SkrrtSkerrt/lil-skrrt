@@ -455,3 +455,97 @@ class TestTerminalOutputCleanliness:
         result = env.execute("command -v cat >/dev/null 2>&1 && echo 'yes'")
         assert result["output"].strip() == "yes"
         _assert_clean(result["output"])
+
+
+def test_read_file_tail_includes_unterminated_last_line(tmp_path, ops):
+    (tmp_path / "-log.txt").write_text("alpha\nbravo\ncharlie")
+    result = ops.read_file("-log.txt", offset=-2)
+    assert result.error is None
+    assert result.content == "     2|bravo\n     3|charlie"
+    assert result.total_lines == 3
+
+    page = ops.read_file("-log.txt", offset=-3, limit=1)
+    assert page.content == "     1|alpha"
+    assert page.truncated
+    assert "offset=2" in page.hint
+
+
+def test_read_file_lists_and_pages_directory_entries(tmp_path, ops):
+    folder = tmp_path / "project with spaces"
+    folder.mkdir()
+    (folder / ".hidden").touch()
+    (folder / "notes.txt").touch()
+    (folder / "src").mkdir()
+
+    first = ops.read_file(folder.name, limit=2)
+    assert first.is_directory and first.truncated
+    assert set(first.content.splitlines()) <= {".hidden", "notes.txt", "src/"}
+    assert len(first.content.splitlines()) == 2
+    assert "offset=3" in first.hint
+
+    second = ops.read_file(folder.name, offset=3, limit=2)
+    assert second.is_directory and not second.truncated
+    assert set(first.content.splitlines() + second.content.splitlines()) == {
+        ".hidden", "notes.txt", "src/",
+    }
+    assert ops.read_file(folder.name, offset=-1).error
+
+
+def test_raw_read_caps_transfer_after_growth_and_protects_move_destination(tmp_path, ops, monkeypatch):
+    source = tmp_path / "source.txt"
+    source.write_text("Original source\n")
+    destination = tmp_path / "destination.txt"
+    destination.write_text("tiny")
+    monkeypatch.setattr("tools.file_operations._RAW_READ_MAX_BYTES", 16)
+    execute = ops._exec
+
+    def grow_after_probe(command, *args, **kwargs):
+        result = execute(command, *args, **kwargs)
+        if command.startswith("wc -c"):
+            destination.write_text("destination data " * 1000)
+        if command.startswith("head -c 17 "):
+            assert len(result.stdout.encode()) == 17
+        return result
+
+    monkeypatch.setattr(ops, "_exec", grow_after_probe)
+    read = ops.read_file_raw(destination.name)
+    assert read.too_large and not read.not_found
+    assert read.content == ""
+    assert ops.move_file(source.name, destination.name).error
+    assert source.read_text() == "Original source\n"
+    assert destination.read_text() == "destination data " * 1000
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO is a POSIX file type")
+def test_read_file_refuses_named_pipe_without_opening_it(tmp_path, ops):
+    pipe = tmp_path / "stream"
+    os.mkfifo(pipe)
+    for read in (ops.read_file, ops.read_file_raw):
+        result = read(pipe.name)
+        assert "not a regular file" in result.error
+
+
+def test_search_coverage_distinguishes_exact_page_from_more_results(tmp_path, ops, monkeypatch):
+    from tools import file_tools
+
+    (tmp_path / "inventory.txt").write_text("Total apples\nTotal pears\n")
+    monkeypatch.setattr(file_tools, "_get_file_ops", lambda _: ops)
+
+    def search(pattern="Total", **kwargs):
+        return json.loads(file_tools.search_tool(
+            pattern, path="inventory.txt", task_id="search-coverage", **kwargs,
+        ))
+
+    exact = search(limit=2)
+    assert exact["coverage"] == "complete"
+    assert "next_offset" not in exact
+    first = search(limit=1)
+    assert first["coverage"] == "partial"
+    assert first["next_offset"] == 1
+    last = search(limit=1, offset=1)
+    assert last["coverage"] == "partial"
+    assert "next_offset" not in last
+    assert search(pattern="something-absent")["coverage"] == "complete"
+    failed = search(pattern="[")
+    assert failed["coverage"] == "unknown"
+    assert failed["error"]

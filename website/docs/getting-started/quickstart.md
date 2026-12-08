@@ -8,6 +8,19 @@ description: "Your first conversation with Lil Skrrt — from install to chattin
 
 This guide gets you from zero to a working Lil Skrrt setup that survives real use. Install, choose a provider, verify a working chat, and know exactly what to do when something breaks.
 
+## Set up a local Ollama model
+
+During first-time setup, choose **Local setup** to select an Ollama model and verify file tools before continuing to messaging setup. On an existing installation, start the same check with:
+
+```bash
+lil-skrrt setup local
+```
+
+Choose the recommended Qwen3.5 9B download or an installed model, then choose an existing project directory. Setup tests the model's `read_file` call on a temporary file and checks the running context allocation against your CLI tool definitions. After both checks pass, it backs up your current configuration and saves the local model and file tool settings.
+
+Start Lil Skrrt from the selected directory using the command printed at the end. A project directory sets the CLI's starting directory. Local tools run with your operating system user's permissions, and your existing approval settings still apply. Setup also prints a first-chat prompt that searches and reads a sample inventory saved in your profile. The sample's expected total is 17.
+
+
 ## Prefer to watch?
 
 **Onchain AI Garage** put together a Masterclass walkthrough of installation, setup, and basic commands — a good companion to this page if you'd rather follow along on video. For more, see the full [Lil Skrrt Tutorials & Use Cases](https://www.youtube.com/channel/UCqB1bhMwGsW-yefBxYwFCCg) playlist.

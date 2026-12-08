@@ -307,18 +307,18 @@ def _validate_operations(
 
         elif op.operation == OperationType.DELETE:
             read_result = file_ops.read_file_raw(op.file_path)
-            if read_result.error:
-                errors.append(f"{op.file_path}: file not found for deletion")
+            if read_result.error and not getattr(read_result, "too_large", False):
+                errors.append(f"{op.file_path}: cannot read for deletion: {read_result.error}")
 
         elif op.operation == OperationType.MOVE:
             if not op.new_path:
                 errors.append(f"{op.file_path}: MOVE operation missing destination path")
                 continue
             src_result = file_ops.read_file_raw(op.file_path)
-            if src_result.error:
-                errors.append(f"{op.file_path}: source file not found for move")
+            if src_result.error and not getattr(src_result, "too_large", False):
+                errors.append(f"{op.file_path}: cannot read source for move: {src_result.error}")
             dst_result = file_ops.read_file_raw(op.new_path)
-            if not dst_result.error:
+            if not dst_result.error or getattr(dst_result, "not_found", None) is False:
                 errors.append(
                     f"{op.new_path}: destination already exists — move would overwrite"
                 )
@@ -485,12 +485,15 @@ def _apply_delete(op: PatchOperation, file_ops: Any) -> Tuple[bool, str]:
     # Read before deleting so we can produce a real unified diff.
     # Validation already confirmed existence; this guards against races.
     read_result = file_ops.read_file_raw(op.file_path)
-    if read_result.error:
-        return False, f"Cannot delete {op.file_path}: file not found"
+    too_large = getattr(read_result, "too_large", False)
+    if read_result.error and not too_large:
+        return False, f"Cannot delete {op.file_path}: {read_result.error}"
 
     result = file_ops.delete_file(op.file_path)
     if result.error:
         return False, result.error
+    if too_large:
+        return True, f"# Deleted: {op.file_path} (diff exceeds the whole-file read limit)"
 
     removed_lines = read_result.content.splitlines(keepends=True)
     diff = ''.join(difflib.unified_diff(

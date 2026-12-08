@@ -69,11 +69,16 @@ lil-skrrt model        # Choose your LLM provider and model
 lil-skrrt tools        # Configure which tools are enabled
 lil-skrrt config set   # Set individual config values
 lil-skrrt gateway      # Start the messaging gateway (Telegram, Discord, etc.)
-lil-skrrt setup        # Run the full setup wizard (configures everything at once)
+lil-skrrt setup        # Run the setup wizard
+lil-skrrt setup local  # Set up Ollama and verify local file tools
 lil-skrrt claw migrate # Migrate from OpenClaw (if coming from OpenClaw)
 lil-skrrt update       # Update to the latest version
 lil-skrrt doctor       # Diagnose any issues
 ```
+
+For local inference, start Ollama and choose **Local setup** in the first-time wizard. The setup checks the model's live context allocation and verifies that it can read a file through Lil Skrrt. It also prints a first-chat prompt to try search and file tails.
+
+Get the packaged build and release notes from [GitHub Releases](https://github.com/SkrrtSkerrt/lil-skrrt/releases/latest).
 
 📖 **[Full documentation →](https://lil-skrrt.nousresearch.com/docs/)**
 

@@ -675,6 +675,9 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = 
                 "to keep context usage efficient."
             ))
 
+        if result_dict.get("is_directory") or result_dict.get("error"):
+            return json.dumps(result_dict, ensure_ascii=False)
+
         # ── Track for consecutive-loop detection ──────────────────────
         read_key = ("read", path, offset, limit)
         with _read_tracker_lock:
@@ -719,7 +722,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 500, task_id: str = 
         # Outside the _read_tracker_lock so the registry's own locking
         # isn't nested under ours.
         try:
-            _partial = (offset > 1) or bool(result_dict.get("truncated"))
+            _partial = (offset != 1) or bool(result_dict.get("truncated"))
             file_state.record_read(task_id, resolved_str, partial=_partial)
         except Exception:
             logger.debug("file_state.record_read failed", exc_info=True)
@@ -1121,6 +1124,8 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             file_glob or "",
             limit,
             offset,
+            output_mode,
+            context,
         )
         with _read_tracker_lock:
             task_data = _read_tracker.setdefault(task_id, {
@@ -1161,13 +1166,22 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
                 "The results have not changed. Use the information you already have."
             )
 
-        result_json = json.dumps(result_dict, ensure_ascii=False)
-        # Hint when results were truncated — explicit next offset is clearer
-        # than relying on the model to infer it from total_count vs match count.
-        if result_dict.get("truncated"):
+        next_offset = result_dict.get("next_offset")
+        if next_offset is None and result_dict.get("truncated"):
             next_offset = offset + limit
-            result_json += f"\n\n[Hint: Results truncated. Use offset={next_offset} to see more, or narrow with a more specific pattern or file_glob.]"
-        return result_json
+            result_dict["next_offset"] = next_offset
+        if next_offset is not None:
+            result_dict["_hint"] = f"More results are available. Use offset={next_offset} for the next page."
+        elif result_dict.get("coverage") == "complete":
+            result_dict["_hint"] = (
+                "All result rows for the requested search scope are on this page. "
+                "Backend ignore rules still apply, and hidden or ignored files may have been skipped."
+            )
+        elif result_dict.get("coverage") == "partial":
+            result_dict["_hint"] = "This page follows earlier results. There is no next page."
+        elif result_dict.get("coverage") == "unknown" and not result_dict.get("error"):
+            result_dict["_hint"] = "Search coverage could not be verified. Narrow the path or pattern."
+        return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         return tool_error(str(e))
 
@@ -1187,13 +1201,13 @@ def _check_file_reqs():
 
 READ_FILE_SCHEMA = {
     "name": "read_file",
-    "description": "Read a text file with line numbers and pagination. Use this instead of cat/head/tail in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are rejected; use offset and limit to read specific sections of large files. NOTE: Cannot read images or binary files — use vision_analyze for images.",
+    "description": "Read a text file with line numbers or list a directory with pagination. Use a negative offset to read from the end of a file, for example -20 for the last 20 lines. Use this instead of cat/head/tail/ls in terminal. Output format: 'LINE_NUM|CONTENT'. Suggests similar filenames if not found. Use offset and limit for large files. Reads exceeding ~100K characters are rejected; use offset and limit to read specific sections of large files. NOTE: Cannot read images or binary files — use vision_analyze for images.",
     "parameters": {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Path to the file to read (absolute, relative, or ~/path)"},
-            "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default: 1)", "default": 1, "minimum": 1},
-            "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 500, max: 2000)", "default": 500, "maximum": 2000}
+            "path": {"type": "string", "description": "Path to the text file or directory (absolute, relative, or ~/path)"},
+            "offset": {"type": "integer", "description": "Start line or directory entry (1-indexed). For files, a negative offset counts back from the last line.", "default": 1},
+            "limit": {"type": "integer", "description": "Maximum lines or directory entries (default: 500, max: 2000)", "default": 500, "maximum": 2000}
         },
         "required": ["path"]
     }
@@ -1270,7 +1284,7 @@ PATCH_SCHEMA = {
 
 SEARCH_FILES_SCHEMA = {
     "name": "search_files",
-    "description": "Search file contents or find files by name. Use this instead of grep/rg/find/ls in terminal. Ripgrep-backed, faster than shell equivalents.\n\nContent search (target='content'): Regex search inside files. Output modes: full matches with line numbers, file paths only, or match counts.\n\nFile search (target='files'): Find files by glob pattern (e.g., '*.py', '*config*'). Also use this instead of ls — results sorted by modification time.",
+    "description": "Search file contents or find files by name. Use this instead of grep/rg/find/ls in terminal. Ripgrep-backed, faster than shell equivalents.\n\nContent search (target='content'): Regex search inside files. Output modes: full matches with line numbers, file paths only, or match counts.\n\nFile search (target='files'): Find files by glob pattern (e.g., '*.py', '*config*'). Use read_file for a directory listing. Check coverage before treating a page as exhaustive, and use next_offset when available.",
     "parameters": {
         "type": "object",
         "properties": {
