@@ -53,6 +53,11 @@ SUMMARY_PREFIX = (
     "that appears AFTER this summary. The current session state (files, "
     "config, etc.) may reflect work described here — avoid repeating it:"
 )
+ACTIVE_TURN_SUMMARY_PREFIX = (
+    "[CONTEXT COMPACTION — REFERENCE ONLY] This is a checkpoint of earlier work on "
+    "the active user request, which remains in the conversation. Use the checkpoint "
+    "and newer tool results to continue that request. Avoid repeating completed actions."
+)
 LEGACY_SUMMARY_PREFIX = "[CONTEXT SUMMARY]:"
 
 # Minimum tokens for the summary output
@@ -1217,7 +1222,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
     def _strip_summary_prefix(summary: str) -> str:
         """Return summary body without the current or legacy handoff prefix."""
         text = (summary or "").strip()
-        for prefix in (SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX):
+        for prefix in (SUMMARY_PREFIX, ACTIVE_TURN_SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX):
             if text.startswith(prefix):
                 return text[len(prefix):].lstrip()
         return text
@@ -1231,7 +1236,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
     @staticmethod
     def _is_context_summary_content(content: Any) -> bool:
         text = _content_text_for_contains(content).lstrip()
-        return text.startswith(SUMMARY_PREFIX) or text.startswith(LEGACY_SUMMARY_PREFIX)
+        return text.startswith((SUMMARY_PREFIX, ACTIVE_TURN_SUMMARY_PREFIX, LEGACY_SUMMARY_PREFIX))
 
     @classmethod
     def _find_latest_context_summary(
@@ -1579,11 +1584,24 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         compress_start = self._align_boundary_forward(messages, compress_start)
 
         # Use token-budget tail protection instead of fixed message count
-        compress_end = self._find_tail_cut_by_tokens(messages, compress_start)
+        tail_budget = min(
+            self.tail_token_budget, max(1, int(ace[1].effective_context_capacity * self.summary_target_ratio)),
+        ) if ace else None
+        compress_end = self._find_tail_cut_by_tokens(messages, compress_start, tail_budget)
+        summarizing_active_work = False
         if ace:
             active_index = next((i for i, m in enumerate(messages)
                                  if m.get("_ace_active_request")), len(messages))
-            compress_end = min(compress_end, active_index)
+            if active_index <= compress_start:
+                # Keep the active request in the head and summarize earlier
+                # completed work within that same turn.
+                compress_start = self._align_boundary_forward(
+                    messages, max(compress_start, active_index + 1),
+                )
+                compress_end = self._find_tail_cut_by_tokens(messages, compress_start, tail_budget)
+                summarizing_active_work = True
+            else:
+                compress_end = min(compress_end, active_index)
             # Leave room for the summary instructions, previous handoff and
             # generation. Keep at least one whole group for the final guard.
             max_source_chars = ace[1].effective_context_capacity * 2
@@ -1596,6 +1614,9 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             compress_end = self._align_boundary_backward(messages, compress_end)
 
         if compress_start >= compress_end:
+            if ace:
+                logger.info("ACE_NO_PROGRESS reason=no_complete_compaction_window head=%d tail=%d",
+                            compress_start, compress_end)
             return messages
 
         turns_to_summarize = messages[compress_start:compress_end]
@@ -1640,7 +1661,14 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             )
 
         # Phase 3: Generate structured summary
+        if summarizing_active_work and not focus_topic:
+            focus_topic = (
+                "The active request is retained separately. Record completed actions, "
+                "relevant tool results, and remaining work without repeating the task."
+            )
         summary = self._generate_summary(turns_to_summarize, focus_topic=focus_topic)
+        if summarizing_active_work and summary:
+            summary = f"{ACTIVE_TURN_SUMMARY_PREFIX}\n{self._strip_summary_prefix(summary)}"
 
         # If summary generation failed, behavior splits on
         # ``abort_on_summary_failure`` (config: compression.abort_on_summary_failure):
@@ -1726,7 +1754,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         # user request as fresh input (#11475, #14521). Append the explicit
         # end marker — the same one used in the merge-into-tail path — so
         # the model has a clear "summary above, not new input" signal.
-        if not _merge_summary_into_tail and summary_role == "user":
+        if not _merge_summary_into_tail and summary_role == "user" and not summarizing_active_work:
             summary = (
                 summary
                 + "\n\n--- END OF CONTEXT SUMMARY — "
@@ -1739,11 +1767,12 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         for i in range(compress_end, n_messages):
             msg = messages[i].copy()
             if _merge_summary_into_tail and i == compress_end:
-                merged_prefix = (
-                    summary
-                    + "\n\n--- END OF CONTEXT SUMMARY — "
-                    "respond to the message below, not the summary above ---\n\n"
-                )
+                merged_prefix = summary + "\n\n"
+                if not summarizing_active_work:
+                    merged_prefix += (
+                        "--- END OF CONTEXT SUMMARY — "
+                        "respond to the message below, not the summary above ---\n\n"
+                    )
                 msg["content"] = _append_text_to_content(
                     msg.get("content"),
                     merged_prefix,

@@ -625,6 +625,8 @@ def adaptive_compress_context(agent, messages, system_message, task_id, budget, 
         return request_tokens({"messages": items})
 
     candidate = [dict(message) for message in messages]
+    for message in candidate:
+        message.pop("_ace_active_request", None)
     if 0 <= active_index < len(candidate):
         candidate[active_index]["_ace_active_request"] = True
     env = get_active_env(task_id)

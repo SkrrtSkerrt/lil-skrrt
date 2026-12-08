@@ -271,3 +271,52 @@ def test_unverified_runner_probe_does_not_allow_oversized_dispatch(local_agent, 
     assert result["failed"]
     assert probe.call_count == 1
     local_agent._interruptible_api_call.assert_not_called()
+
+
+def test_ace_compacts_completed_tools_during_the_first_user_turn(local_agent):
+    from agent.context_compressor import ACTIVE_TURN_SUMMARY_PREFIX
+
+    task = "Inventory the orchard records and report the result."
+    completed_calls = []
+    rebuilt_payloads = []
+    summarizer_calls = []
+
+    def fake_model(payload):
+        if not payload.get("tools"):
+            summarizer_calls.append(payload)
+            return response("## Progress\nReviewed earlier records. Continue from the latest result.")
+        if summarizer_calls:
+            rebuilt_payloads.append(payload)
+            return response("The orchard inventory is complete.")
+        index = len(completed_calls)
+        return response(
+            finish="tool_calls",
+            calls=[tool_call(f'{{"item":"record {index}"}}', f"call_{index}")],
+        )
+
+    def record_result(message, messages, *_):
+        call = message.tool_calls[0]
+        completed_calls.append(call.id)
+        messages.append({
+            "role": "tool",
+            "name": "example",
+            "tool_call_id": call.id,
+            "content": "Orchard record entry. " * 850,
+        })
+
+    local_agent._interruptible_api_call.side_effect = fake_model
+    local_agent._execute_tool_calls = MagicMock(side_effect=record_result)
+    result = local_agent.run_conversation(task)
+
+    assert result["completed"]
+    assert len(summarizer_calls) == 1
+    assert len(rebuilt_payloads) == 1
+    messages = rebuilt_payloads[0]["messages"]
+    assert any(m["role"] == "user" and m["content"] == task for m in messages)
+    assert any(ACTIVE_TURN_SUMMARY_PREFIX in (m.get("content") or "") for m in messages)
+    calls = {call["id"] for m in messages for call in m.get("tool_calls", [])}
+    results = {m["tool_call_id"] for m in messages if m["role"] == "tool"}
+    assert calls == results
+    assert completed_calls[-1] in results
+    assert 0 < len(results) < len(completed_calls)
+    assert len(completed_calls) == len(set(completed_calls))
