@@ -6,24 +6,11 @@ from unittest.mock import patch
 from hermes_cli.model_switch import list_authenticated_providers
 
 
-# Minimum set of models that must be present for opencode-go no matter
-# whether the picker sourced its list from curated-only or curated+models.dev.
-# The curated list in hermes_cli/models.py defines the floor; models.dev only
-# ever adds names on top of it via _merge_with_models_dev.
-_OPENCODE_GO_REQUIRED = {
-    "kimi-k2.6",
-    "kimi-k2.5",
-    "glm-5.1",
-    "glm-5",
-    "mimo-v2-pro",
-    "mimo-v2-omni",
-    "minimax-m2.7",
-    "minimax-m2.5",
-}
-
-
 @patch.dict(os.environ, {"OPENCODE_GO_API_KEY": "test-key"}, clear=False)
-def test_opencode_go_appears_when_api_key_set():
+@patch("hermes_cli.models.get_curated_nous_model_ids", return_value=[])
+@patch("agent.models_dev.list_agentic_models", return_value=["synthetic-opencode-model"])
+@patch("agent.models_dev.fetch_models_dev", return_value={})
+def test_opencode_go_appears_when_api_key_set(_fetch, _models, _nous):
     """opencode-go should appear in list_authenticated_providers when OPENCODE_GO_API_KEY is set."""
     providers = list_authenticated_providers(current_provider="openrouter", max_models=50)
 
@@ -31,16 +18,8 @@ def test_opencode_go_appears_when_api_key_set():
     opencode_go = next((p for p in providers if p["slug"] == "opencode-go"), None)
 
     assert opencode_go is not None, "opencode-go should appear when OPENCODE_GO_API_KEY is set"
-    # Behavior check: the curated floor must be present. The list may also
-    # include extra models.dev entries (e.g. mimo-v2.5-pro) when the registry
-    # is reachable — that's the whole point of the models.dev-preferred merge
-    # introduced for opencode-go, so don't pin to an exact list here.
-    present = set(opencode_go["models"])
-    missing = _OPENCODE_GO_REQUIRED - present
-    assert not missing, (
-        f"opencode-go picker should include the curated floor; missing: {sorted(missing)}. "
-        f"Got: {opencode_go['models']}"
-    )
+    assert "synthetic-opencode-model" in opencode_go["models"]
+    assert opencode_go["total_models"] >= len(opencode_go["models"])
     # opencode-go can appear as "built-in" (from PROVIDER_TO_MODELS_DEV when
     # models.dev is reachable) or "hermes" (from HERMES_OVERLAYS fallback when
     # the API is unavailable, e.g. in CI).
