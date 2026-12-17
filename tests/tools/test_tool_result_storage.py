@@ -549,3 +549,27 @@ class TestPerToolThresholds:
             assert val == 100_000
         except ImportError:
             pytest.skip("file_tools not importable in test env")
+
+
+def test_opt_in_local_artifact_is_private_and_readable_in_ranges(monkeypatch, tmp_path):
+    import json
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from tools.environments.local import LocalEnvironment
+    from tools.file_tools import read_file_tool
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    env = Mock(spec=LocalEnvironment)
+    saved = maybe_persist_tool_result(
+        "alpha\nbeta\ngamma\n", "read_file", "artifact", env=env,
+        threshold=4, durable_local=True,
+    )
+    path = Path(saved.split("Full output saved to: ", 1)[1].splitlines()[0])
+    assert path.parent == tmp_path / "tool-results"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.read_text() == "alpha\nbeta\ngamma\n"
+    result = json.loads(read_file_tool(str(path), offset=2, limit=1, task_id="ace-artifact-range"))
+    assert "beta" in result["content"]
+    assert "alpha" not in result["content"]
+    env.execute.assert_not_called()

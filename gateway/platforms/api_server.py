@@ -62,6 +62,13 @@ def _chat_finish_reason(result):
         return "error"
     return "stop"
 
+def _chat_input_exceeds_context(result):
+    return (
+        result.get("turn_exit_reason") == "ace_context_pressure"
+        and result.get("api_calls") == 0 and not result.get("partial")
+    )
+
+
 API_SERVER_ADAPTER_KEY = web.AppKey("api_server_adapter", object) if AIOHTTP_AVAILABLE else "api_server_adapter"
 
 # Default settings
@@ -112,7 +119,7 @@ def _coerce_request_bool(value: Any, default: bool = False) -> bool:
 
 
 def _normalize_chat_content(
-    content: Any, *, _max_depth: int = 10, _depth: int = 0,
+    content: Any, *, text_limit: int = MAX_NORMALIZED_TEXT_LENGTH, _max_depth: int = 10, _depth: int = 0,
 ) -> str:
     """Normalize OpenAI chat message content into a plain text string.
 
@@ -132,7 +139,7 @@ def _normalize_chat_content(
     if content is None:
         return ""
     if isinstance(content, str):
-        return content[:MAX_NORMALIZED_TEXT_LENGTH] if len(content) > MAX_NORMALIZED_TEXT_LENGTH else content
+        return content[:text_limit] if len(content) > text_limit else content
 
     if isinstance(content, list):
         parts: List[str] = []
@@ -140,31 +147,31 @@ def _normalize_chat_content(
         for item in items:
             if isinstance(item, str):
                 if item:
-                    parts.append(item[:MAX_NORMALIZED_TEXT_LENGTH])
+                    parts.append(item[:text_limit])
             elif isinstance(item, dict):
                 item_type = str(item.get("type") or "").strip().lower()
                 if item_type in {"text", "input_text", "output_text"}:
                     text = item.get("text", "")
                     if text:
                         try:
-                            parts.append(str(text)[:MAX_NORMALIZED_TEXT_LENGTH])
+                            parts.append(str(text)[:text_limit])
                         except Exception:
                             pass
                 # Silently skip image_url / other non-text parts
             elif isinstance(item, list):
-                nested = _normalize_chat_content(item, _max_depth=_max_depth, _depth=_depth + 1)
+                nested = _normalize_chat_content(item, text_limit=text_limit, _max_depth=_max_depth, _depth=_depth + 1)
                 if nested:
                     parts.append(nested)
             # Check accumulated size
-            if sum(len(p) for p in parts) >= MAX_NORMALIZED_TEXT_LENGTH:
+            if sum(len(p) for p in parts) >= text_limit:
                 break
         result = "\n".join(parts)
-        return result[:MAX_NORMALIZED_TEXT_LENGTH] if len(result) > MAX_NORMALIZED_TEXT_LENGTH else result
+        return result[:text_limit] if len(result) > text_limit else result
 
     # Fallback for unexpected types (int, float, bool, etc.)
     try:
         result = str(content)
-        return result[:MAX_NORMALIZED_TEXT_LENGTH] if len(result) > MAX_NORMALIZED_TEXT_LENGTH else result
+        return result[:text_limit] if len(result) > text_limit else result
     except Exception:
         return ""
 
@@ -178,7 +185,7 @@ _IMAGE_PART_TYPES = frozenset({"image_url", "input_image"})
 _FILE_PART_TYPES = frozenset({"file", "input_file"})
 
 
-def _normalize_multimodal_content(content: Any) -> Any:
+def _normalize_multimodal_content(content: Any, *, text_limit: int = MAX_NORMALIZED_TEXT_LENGTH) -> Any:
     """Validate and normalize multimodal content for the API server.
 
     Returns a plain string when the content is text-only, or a list of
@@ -199,22 +206,20 @@ def _normalize_multimodal_content(content: Any) -> Any:
     if content is None:
         return ""
     if isinstance(content, str):
-        return content[:MAX_NORMALIZED_TEXT_LENGTH] if len(content) > MAX_NORMALIZED_TEXT_LENGTH else content
+        return content[:text_limit] if len(content) > text_limit else content
     if not isinstance(content, list):
         # Mirror the legacy text-normalizer's fallback so callers that
         # pre-existed image support still get a string back.
-        return _normalize_chat_content(content)
+        return _normalize_chat_content(content, text_limit=text_limit)
 
     items = content[:MAX_CONTENT_LIST_SIZE] if len(content) > MAX_CONTENT_LIST_SIZE else content
     normalized_parts: List[Dict[str, Any]] = []
-    text_accum_len = 0
 
     for part in items:
         if isinstance(part, str):
             if part:
-                trimmed = part[:MAX_NORMALIZED_TEXT_LENGTH]
+                trimmed = part[:text_limit]
                 normalized_parts.append({"type": "text", "text": trimmed})
-                text_accum_len += len(trimmed)
             continue
 
         if not isinstance(part, dict):
@@ -233,9 +238,8 @@ def _normalize_multimodal_content(content: Any) -> Any:
             if not isinstance(text, str):
                 text = str(text)
             if text:
-                trimmed = text[:MAX_NORMALIZED_TEXT_LENGTH]
+                trimmed = text[:text_limit]
                 normalized_parts.append({"type": "text", "text": trimmed})
-                text_accum_len += len(trimmed)
             continue
 
         if part_type in _IMAGE_PART_TYPES:
@@ -1142,17 +1146,23 @@ class APIServerAdapter(BasePlatformAdapter):
         for idx, msg in enumerate(messages):
             role = msg.get("role", "")
             raw_content = msg.get("content", "")
+            if isinstance(raw_content, list) and len(raw_content) > MAX_CONTENT_LIST_SIZE:
+                return web.json_response(_openai_error(
+                    f"Message content may contain at most {MAX_CONTENT_LIST_SIZE} parts.",
+                    code="invalid_content_part", param=f"messages[{idx}].content",
+                ), status=400)
             if role == "system":
                 # System messages don't support images (Anthropic rejects, OpenAI
                 # text-model systems don't render them).  Flatten to text.
-                content = _normalize_chat_content(raw_content)
+                content = _normalize_chat_content(raw_content, text_limit=MAX_REQUEST_BYTES)
                 if system_prompt is None:
                     system_prompt = content
                 else:
                     system_prompt = system_prompt + "\n" + content
             elif role in {"user", "assistant"}:
                 try:
-                    content = _normalize_multimodal_content(raw_content)
+                    # Let the agent budget the complete text within the HTTP body limit.
+                    content = _normalize_multimodal_content(raw_content, text_limit=MAX_REQUEST_BYTES)
                 except ValueError as exc:
                     return _multimodal_validation_error(exc, param=f"messages[{idx}].content")
                 conversation_messages.append({"role": role, "content": content})
@@ -1369,6 +1379,15 @@ class APIServerAdapter(BasePlatformAdapter):
         }
         if gateway_session_key:
             response_headers["X-Lil-Skrrt-Session-Key"] = gateway_session_key
+        recovery_id = result.get("recovery_id")
+        if recovery_id:
+            response_headers["X-Lil-Skrrt-Recovery-Id"] = recovery_id
+        if _chat_input_exceeds_context(result):
+            response_headers["X-Lil-Skrrt-Completed"] = "false"
+            return web.json_response(
+                _openai_error(err_msg or "Input exceeds the available context.", code="context_length_exceeded"),
+                status=400, headers=response_headers,
+            )
 
         # Hard-fail path: no usable assistant text AND a real failure → 5xx
         # with OpenAI-style error envelope so SDK clients raise instead of
@@ -1412,7 +1431,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "total_tokens": usage.get("total_tokens", 0),
             },
         }
-        if is_partial or is_failed or not completed:
+        if is_partial or is_failed or not completed or recovery_id:
             response_data["hermes"] = {
                 "completed": completed,
                 "partial": is_partial,
@@ -1422,6 +1441,8 @@ class APIServerAdapter(BasePlatformAdapter):
             }
             response_headers["X-Lil-Skrrt-Completed"] = "false"
             response_headers["X-Lil-Skrrt-Partial"] = "true" if is_partial else "false"
+            if recovery_id:
+                response_data["hermes"]["recovery_id"] = recovery_id
             if err_msg:
                 response_headers["X-Lil-Skrrt-Error"] = err_msg[:200]
 
@@ -1535,7 +1556,8 @@ class APIServerAdapter(BasePlatformAdapter):
             except Exception as exc:
                 logger.warning("Agent task %s failed, usage data lost: %s", completion_id, exc)
 
-            if not sent_content:
+            input_exceeds_context = _chat_input_exceeds_context(result)
+            if not sent_content and not input_exceeds_context:
                 remaining_text = result.get("final_response") or result.get("error")
                 if remaining_text:
                     await _emit(remaining_text)
@@ -1551,6 +1573,13 @@ class APIServerAdapter(BasePlatformAdapter):
                     "total_tokens": usage.get("total_tokens", 0),
                 },
             }
+            if input_exceeds_context:
+                finish_chunk["hermes"] = {
+                    "error_code": "context_length_exceeded",
+                    "error": result.get("error") or "Input exceeds the available context.",
+                }
+            if result.get("recovery_id"):
+                finish_chunk.setdefault("hermes", {})["recovery_id"] = result["recovery_id"]
             await response.write(f"data: {json.dumps(finish_chunk)}\n\n".encode())
             await response.write(b"data: [DONE]\n\n")
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):

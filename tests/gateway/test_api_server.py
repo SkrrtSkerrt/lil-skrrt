@@ -3367,3 +3367,37 @@ class TestSessionKeyHeader:
             assert resp.status == 200
             data = await resp.json()
             assert data["features"]["session_key_header"] == "X-Lil-Skrrt-Session-Key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_context_boundary_surfaces_rejection_without_clipping(adapter, stream):
+    input_text = "the full prompt " * 5000 + "KEEP-THE-END"
+    result = {
+        "final_response": "[ACE] Protected context leaves too little generation space.",
+        "error": "Split the task into smaller requests.",
+        "completed": False, "failed": True, "partial": False,
+        "api_calls": 0, "turn_exit_reason": "ace_context_pressure",
+    }
+    app = _create_app(adapter)
+    async with TestClient(TestServer(app)) as client:
+        with patch.object(adapter, "_run_agent", new_callable=AsyncMock) as run:
+            run.return_value = (result, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
+            resp = await client.post("/v1/chat/completions", json={
+                "model": "hermes-agent", "stream": stream,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": input_text}]}],
+            })
+            if stream:
+                assert resp.status == 200
+                chunks = [
+                    json.loads(line[6:]) for line in (await resp.text()).splitlines()
+                    if line.startswith("data: ") and line != "data: [DONE]"
+                ]
+                assert chunks[-1]["choices"][0]["finish_reason"] == "error"
+                assert chunks[-1]["hermes"]["error_code"] == "context_length_exceeded"
+                assert not any("content" in chunk["choices"][0]["delta"] for chunk in chunks)
+            else:
+                assert resp.status == 400
+                assert (await resp.json())["error"]["code"] == "context_length_exceeded"
+            run.assert_awaited_once()
+            assert run.call_args.kwargs["user_message"] == input_text

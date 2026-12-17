@@ -254,3 +254,8 @@ class TestDefaultPlatformWebSearchCoverage:
 
     def test_hermes_api_server_toolset_includes_web_search(self):
         assert "web_search" in resolve_toolset("hermes-api-server")
+
+
+def test_file_read_exposes_only_the_read_schema():
+    assert resolve_toolset("file_read") == ["read_file"]
+    assert {"read_file", "write_file", "patch", "search_files"} <= set(resolve_toolset("file"))

@@ -198,6 +198,12 @@ TOOLSETS = {
         "includes": []
     },
     
+    "file_read": {
+        "description": "Read file contents with a single read_file tool schema",
+        "tools": ["read_file"],
+        "includes": []
+    },
+
     "tts": {
         "description": "Text-to-speech: convert text to audio with Edge TTS (free), ElevenLabs, OpenAI, or xAI",
         "tools": ["text_to_speech"],

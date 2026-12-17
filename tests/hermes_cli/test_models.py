@@ -8,6 +8,8 @@ from hermes_cli.models import (
     check_nous_free_tier, _FREE_TIER_CACHE_TTL,
     union_with_portal_free_recommendations,
     union_with_portal_paid_recommendations,
+    clear_provider_models_cache,
+    cached_provider_model_ids,
 )
 import hermes_cli.models as _models_mod
 
@@ -16,6 +18,40 @@ LIVE_OPENROUTER_MODELS = [
     ("qwen/qwen3.7-max", ""),
     ("nvidia/nemotron-3-super-120b-a12b:free", "free"),
 ]
+
+
+def test_clear_provider_models_cache_invalidates_catalogs(monkeypatch, tmp_path):
+    import agent.models_dev as models_dev
+
+    cache_path = tmp_path / "models_dev_cache.json"
+    cache_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(models_dev, "_get_cache_path", lambda: cache_path)
+    monkeypatch.setattr(models_dev, "_models_dev_cache", {"stale": {}})
+    monkeypatch.setattr(models_dev, "_models_dev_cache_time", 123.0)
+    monkeypatch.setattr(_models_mod, "_openrouter_catalog_cache", [("stale/model", "")])
+
+    clear_provider_models_cache()
+
+    assert _models_mod._openrouter_catalog_cache is None
+    assert models_dev._models_dev_cache == {}
+    assert models_dev._models_dev_cache_time == 0
+    assert not cache_path.exists()
+
+
+def test_cached_provider_model_ids_persists_refresh_for_plain_picker(monkeypatch, tmp_path):
+    cache_path = tmp_path / "provider_models_cache.json"
+    monkeypatch.setattr(_models_mod, "_provider_models_cache_path", lambda: cache_path)
+    monkeypatch.setattr(_models_mod, "_credential_fingerprint", lambda _provider: "same-auth")
+    live_fetch = MagicMock(return_value=["gpt-new", "gpt-current"])
+    monkeypatch.setattr(_models_mod, "provider_model_ids", live_fetch)
+
+    refreshed = cached_provider_model_ids("openai-codex", force_refresh=True)
+    plain = cached_provider_model_ids("openai-codex")
+
+    assert refreshed == ["gpt-new", "gpt-current"]
+    assert plain == refreshed
+    assert live_fetch.call_count == 1
+    assert cache_path.exists()
 
 
 

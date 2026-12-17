@@ -352,6 +352,14 @@ tool_loop_guardrails:
 #   200K context, threshold 0.50, ratio 0.20 → 20K tokens of recent tail preserved
 #   1M   context, threshold 0.50, ratio 0.20 → 100K tokens of recent tail preserved
 #
+adaptive_context:
+  # Opt in to using verified Ollama headroom for longer outputs.
+  long_output: false
+  # Keep recent ACE traces and private recovery checkpoints.
+  flight_recorder: true
+  # Continue from an ACE handoff in the classic terminal, up to five times per turn.
+  auto_rollover: true
+
 compression:
   # Enable automatic context compression (default: true)
   # Set to false if you prefer to manage context manually or want errors on overflow
@@ -712,6 +720,7 @@ platform_toolsets:
 #   search       - web_search only (no scraping)
 #   terminal     - terminal, process
 #   file         - read_file, write_file, patch, search
+#   file_read    - read_file only, for sessions with a known read-only file task
 #   browser      - browser_navigate, browser_snapshot, browser_click, browser_type,
 #                  browser_scroll, browser_back, browser_press,
 #                  browser_get_images, browser_vision  (requires BROWSERBASE_API_KEY)

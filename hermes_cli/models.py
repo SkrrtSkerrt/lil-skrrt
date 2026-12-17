@@ -69,6 +69,35 @@ OPENROUTER_MODELS: list[tuple[str, str]] = [
 _openrouter_catalog_cache: list[tuple[str, str]] | None = None
 
 
+def clear_provider_models_cache() -> None:
+    """Invalidate on-disk and in-memory model-picker catalogs.
+
+    The next picker build performs live discovery and retains each provider's
+    existing static fallback when the network is unavailable.
+    """
+    global _openrouter_catalog_cache
+    _openrouter_catalog_cache = None
+
+    try:
+        import agent.models_dev as models_dev
+
+        models_dev._models_dev_cache = {}
+        models_dev._models_dev_cache_time = 0
+        models_dev._get_cache_path().unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    try:
+        _provider_models_cache_path().unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    try:
+        _ollama_cloud_cache_path().unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 
 
 def _codex_curated_models() -> list[str]:
@@ -2145,6 +2174,132 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
     if normalized in _MODELS_DEV_PREFERRED:
         return _merge_with_models_dev(normalized, curated_static)
     return curated_static
+
+
+_PROVIDER_MODELS_CACHE_TTL = 3600
+
+
+def _provider_models_cache_path() -> Path:
+    from hermes_constants import get_hermes_home
+
+    return get_hermes_home() / "provider_models_cache.json"
+
+
+def _credential_fingerprint(provider: str) -> str:
+    """Hash credential identity without persisting credential values."""
+    import hashlib
+
+    parts: list[str] = []
+    try:
+        from hermes_cli.auth import PROVIDER_REGISTRY
+
+        config = PROVIDER_REGISTRY.get(provider)
+        if config is not None:
+            for env_name in getattr(config, "api_key_env_vars", ()) or ():
+                parts.append(f"{env_name}={os.environ.get(env_name, '')}")
+            base_env = getattr(config, "base_url_env_var", "") or ""
+            if base_env:
+                parts.append(f"{base_env}={os.environ.get(base_env, '')}")
+    except Exception:
+        pass
+
+    try:
+        from hermes_constants import get_hermes_home
+
+        for relative in ("auth.json", "credentials.json"):
+            path = get_hermes_home() / relative
+            try:
+                parts.append(f"{relative}@{path.stat().st_mtime_ns}")
+            except FileNotFoundError:
+                parts.append(f"{relative}@missing")
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    for raw_path in (
+        "~/.codex/auth.json",
+        "~/.claude/.credentials.json",
+        "~/.config/github-copilot/hosts.json",
+        "~/.minimax/credentials.json",
+    ):
+        path = Path(raw_path).expanduser()
+        try:
+            parts.append(f"{path}@{path.stat().st_mtime_ns}")
+        except FileNotFoundError:
+            parts.append(f"{path}@missing")
+        except Exception:
+            pass
+
+    return hashlib.blake2b("|".join(parts).encode(), digest_size=8).hexdigest()
+
+
+def _load_provider_models_cache() -> dict:
+    try:
+        path = _provider_models_cache_path()
+        if not path.exists():
+            return {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_provider_models_cache(data: dict) -> None:
+    try:
+        from utils import atomic_json_write
+
+        path = _provider_models_cache_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json_write(path, data, indent=None)
+    except Exception:
+        pass
+
+
+def cached_provider_model_ids(
+    provider: Optional[str],
+    *,
+    force_refresh: bool = False,
+    ttl_seconds: int = _PROVIDER_MODELS_CACHE_TTL,
+) -> list[str]:
+    """Return a live provider catalog and persist it for later picker opens."""
+    normalized = normalize_provider(provider) or (provider or "")
+    if not normalized:
+        return []
+
+    cache = _load_provider_models_cache()
+    fingerprint = _credential_fingerprint(normalized)
+    entry = cache.get(normalized)
+    now = time.time()
+
+    if (
+        not force_refresh
+        and isinstance(entry, dict)
+        and entry.get("fp") == fingerprint
+        and isinstance(entry.get("models"), list)
+        and entry["models"]
+        and (now - float(entry.get("at", 0))) < ttl_seconds
+    ):
+        return list(entry["models"])
+
+    live = provider_model_ids(normalized, force_refresh=force_refresh)
+    if live:
+        cache[normalized] = {
+            "fp": fingerprint,
+            "at": now,
+            "models": list(live),
+        }
+        _save_provider_models_cache(cache)
+        return list(live)
+
+    if (
+        isinstance(entry, dict)
+        and entry.get("fp") == fingerprint
+        and isinstance(entry.get("models"), list)
+        and entry["models"]
+    ):
+        return list(entry["models"])
+    return []
 
 
 def _fetch_anthropic_models(timeout: float = 5.0) -> Optional[list[str]]:

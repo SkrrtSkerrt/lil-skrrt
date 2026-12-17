@@ -44,6 +44,7 @@ from tools.terminal_tool import (
     set_sudo_password_callback as _set_sudo_password_callback,
     get_active_env,
 )
+from agent.model_metadata import is_local_endpoint
 from tools.tool_result_storage import (
     maybe_persist_tool_result,
     enforce_turn_budget,
@@ -62,6 +63,16 @@ def _ra():
     return run_agent
 
 
+def _durable_tool_results(agent):
+    settings = getattr(agent, "_adaptive_context", None)
+    return (
+        (getattr(settings, "long_output", False) is True or getattr(settings, "flight_recorder", False) is True)
+        and getattr(agent, "api_mode", None) == "chat_completions"
+        and isinstance(agent.base_url, str) and is_local_endpoint(agent.base_url)
+        and "read_file" in agent.valid_tool_names
+    )
+
+
 def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0) -> None:
     """Execute multiple tool calls concurrently using a thread pool.
 
@@ -70,6 +81,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     """
     tool_calls = assistant_message.tool_calls
     num_tools = len(tool_calls)
+    durable_local = _durable_tool_results(agent)
+    recorder = getattr(agent, "_ace_flight", None)
 
     # ── Pre-flight: interrupt check ──────────────────────────────────
     if agent._interrupt_requested:
@@ -423,7 +436,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             content=function_result,
             tool_name=name,
             tool_use_id=tc.id,
-            env=get_active_env(effective_task_id),
+            env=get_active_env(effective_task_id), durable_local=durable_local,
+            preserve_on_failure=durable_local,
         ) if not _is_multimodal_tool_result(function_result) else function_result
 
         subdir_hints = agent._subdirectory_hints.check_tool_call(name, args)
@@ -445,6 +459,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         # String results pass through unchanged.
         _tool_content = agent._tool_result_content_for_active_model(name, function_result)
         messages.append(make_tool_result_message(name, _tool_content, tc.id))
+        if recorder is not None:
+            recorder.tool_result(messages[-1])
 
         # ── Per-tool /steer drain ───────────────────────────────────
         # Same as the sequential path: drain between each collected
@@ -455,7 +471,7 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     num_tools = len(parsed_calls)
     if num_tools > 0:
         turn_tool_msgs = messages[-num_tools:]
-        enforce_turn_budget(turn_tool_msgs, env=get_active_env(effective_task_id))
+        enforce_turn_budget(turn_tool_msgs, env=get_active_env(effective_task_id), durable_local=durable_local)
 
     # ── /steer injection ──────────────────────────────────────────────
     # Append any pending user steer text to the last tool result so the
@@ -468,6 +484,8 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
 
 def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0) -> None:
     """Execute tool calls sequentially (original behavior). Used for single calls or interactive tools."""
+    durable_local = _durable_tool_results(agent)
+    recorder = getattr(agent, "_ace_flight", None)
     for i, tool_call in enumerate(assistant_message.tool_calls, 1):
         # SAFETY: check interrupt BEFORE starting each tool.
         # If the user sent "stop" during a previous tool's execution,
@@ -846,7 +864,8 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             content=function_result,
             tool_name=function_name,
             tool_use_id=tool_call.id,
-            env=get_active_env(effective_task_id),
+            env=get_active_env(effective_task_id), durable_local=durable_local,
+            preserve_on_failure=durable_local,
         ) if not _is_multimodal_tool_result(function_result) else function_result
 
         # Discover subdirectory context files from tool arguments
@@ -861,6 +880,8 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         # (see parallel path for rationale). String results pass through.
         _tool_content = agent._tool_result_content_for_active_model(function_name, function_result)
         messages.append(make_tool_result_message(function_name, _tool_content, tool_call.id))
+        if recorder is not None:
+            recorder.tool_result(messages[-1])
 
         # ── Per-tool /steer drain ───────────────────────────────────
         # Drain pending steer BETWEEN individual tool calls so the
@@ -895,7 +916,9 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
     # ── Per-turn aggregate budget enforcement ─────────────────────────
     num_tools_seq = len(assistant_message.tool_calls)
     if num_tools_seq > 0:
-        enforce_turn_budget(messages[-num_tools_seq:], env=get_active_env(effective_task_id))
+        enforce_turn_budget(
+            messages[-num_tools_seq:], env=get_active_env(effective_task_id), durable_local=durable_local,
+        )
 
     # ── /steer injection ──────────────────────────────────────────────
     # See _execute_tool_calls_parallel for the rationale. Same hook,

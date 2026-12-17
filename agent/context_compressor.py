@@ -1090,7 +1090,9 @@ The user has requested that this compaction PRIORITISE preserving all informatio
                         or configured_aux.get("model") not in (None, "", self.model)):
                     self._last_summary_error = "ACE automatic compression requires the current local Ollama model"
                     return None
-                response = guarded_summary(ace[0], call_kwargs["messages"], call_kwargs["max_tokens"])
+                response = guarded_summary(
+                    ace[0], call_kwargs["messages"], call_kwargs["max_tokens"], retry_on_length=True,
+                )
                 if response is None:
                     self._last_summary_error = "Local compression could not produce a complete summary within budget"
                     return None
@@ -1515,6 +1517,47 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         compress_end = self._find_tail_cut_by_tokens(messages, compress_start)
         return compress_start < compress_end
 
+    def _compression_bounds(self, messages, budget, active_index):
+        """Compute the same protected boundaries for preflight and compaction."""
+        compress_start = self._protect_head_size(messages)
+        compress_start = self._align_boundary_forward(messages, compress_start)
+
+        # Use token-budget tail protection instead of fixed message count
+        tail_budget = min(
+            self.tail_token_budget, max(1, int(budget.effective_context_capacity * self.summary_target_ratio)),
+        ) if budget else None
+        compress_end = self._find_tail_cut_by_tokens(messages, compress_start, tail_budget)
+        summarizing_active_work = False
+        if budget:
+            if active_index <= compress_start:
+                # Keep the active request in the head and summarize earlier
+                # completed work within that same turn.
+                compress_start = self._align_boundary_forward(
+                    messages, max(compress_start, active_index + 1),
+                )
+                compress_end = self._find_tail_cut_by_tokens(messages, compress_start, tail_budget)
+                summarizing_active_work = True
+            else:
+                compress_end = min(compress_end, active_index)
+            # Leave room for the summary instructions, previous handoff and
+            # generation. Keep at least one whole group for the final guard.
+            max_source_chars = budget.effective_context_capacity * 2
+            source_chars = 0
+            for idx in range(compress_start, compress_end):
+                source_chars += len(self._serialize_for_summary([messages[idx]]))
+                if source_chars > max_source_chars and idx > compress_start:
+                    compress_end = idx
+                    break
+            compress_end = self._align_boundary_backward(messages, compress_end)
+
+        return compress_start, compress_end, summarizing_active_work
+
+    def has_adaptive_compaction_window(self, messages, budget, active_index):
+        if len(messages) <= self._protect_head_size(messages) + 1:
+            return False
+        start, end, _ = self._compression_bounds(messages, budget, active_index)
+        return start < end
+
     # ------------------------------------------------------------------
     # Main compression entry point
     # ------------------------------------------------------------------
@@ -1580,38 +1623,11 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             logger.info("Pre-compression: pruned %d old tool result(s)", pruned_count)
 
         # Phase 2: Determine boundaries
-        compress_start = self._protect_head_size(messages)
-        compress_start = self._align_boundary_forward(messages, compress_start)
-
-        # Use token-budget tail protection instead of fixed message count
-        tail_budget = min(
-            self.tail_token_budget, max(1, int(ace[1].effective_context_capacity * self.summary_target_ratio)),
-        ) if ace else None
-        compress_end = self._find_tail_cut_by_tokens(messages, compress_start, tail_budget)
-        summarizing_active_work = False
-        if ace:
-            active_index = next((i for i, m in enumerate(messages)
-                                 if m.get("_ace_active_request")), len(messages))
-            if active_index <= compress_start:
-                # Keep the active request in the head and summarize earlier
-                # completed work within that same turn.
-                compress_start = self._align_boundary_forward(
-                    messages, max(compress_start, active_index + 1),
-                )
-                compress_end = self._find_tail_cut_by_tokens(messages, compress_start, tail_budget)
-                summarizing_active_work = True
-            else:
-                compress_end = min(compress_end, active_index)
-            # Leave room for the summary instructions, previous handoff and
-            # generation. Keep at least one whole group for the final guard.
-            max_source_chars = ace[1].effective_context_capacity * 2
-            source_chars = 0
-            for idx in range(compress_start, compress_end):
-                source_chars += len(self._serialize_for_summary([messages[idx]]))
-                if source_chars > max_source_chars and idx > compress_start:
-                    compress_end = idx
-                    break
-            compress_end = self._align_boundary_backward(messages, compress_end)
+        active_index = next((i for i, message in enumerate(messages)
+                             if message.get("_ace_active_request")), n_messages) if ace else n_messages
+        compress_start, compress_end, summarizing_active_work = self._compression_bounds(
+            messages, ace[1] if ace else None, active_index,
+        )
 
         if compress_start >= compress_end:
             if ace:
