@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
+import queue
 import sys
 from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
@@ -12,6 +14,112 @@ import pytest
 
 from hermes_state import SessionDB
 from tools.todo_tool import TodoStore
+
+
+def test_rollover_saves_history_and_queues_handoff_in_fresh_session(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    cli = _prepare_cli_with_active_session(tmp_path)
+    cli._pending_input = queue.Queue()
+    cli.agent.compression_enabled = True
+    history = [
+        {"role": "user", "content": "Audit the inventory"},
+        {"role": "assistant", "content": "Verified bin A. Bin B still needs inspection."},
+    ]
+    cli.conversation_history = history
+    original_id = cli.session_id
+    summary = "Goal: Audit inventory.\nCompleted: Verified bin A.\nNext: Inspect bin B."
+    with patch("agent.context_budget.guarded_summary", return_value=SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=summary))],
+    )) as summarise:
+        cli.process_command("/rollover")
+
+    saved, = (tmp_path / "ace" / "recovery").glob("*.json")
+    assert saved.stat().st_mode & 0o777 == 0o600
+    data = json.loads(saved.read_text())
+    assert data["source_messages"] == history
+    assert data["session_id"] == original_id
+    assert cli.session_id != original_id
+    assert cli.conversation_history == []
+    prompt = cli._pending_input.get_nowait()
+    assert summary in prompt
+    assert data["handoff"] in prompt
+    summarise.assert_called_once()
+    assert cli._session_db.get_session(original_id) is not None
+
+
+def test_rollover_uses_saved_recovery_and_flags_unknown_calls(tmp_path, monkeypatch):
+    from agent.ace_flight_recorder import ACEFlightRecorder
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    cli = _prepare_cli_with_active_session(tmp_path)
+    cli._pending_input = queue.Queue()
+    checkpoint = ACEFlightRecorder(tmp_path, "previous-session")
+    checkpoint.tools_started([SimpleNamespace(id="maybe-sent")])
+    checkpoint.save_handoff("Resume reviewing the inventory.")
+
+    cli.process_command(f"/rollover {checkpoint.id}")
+
+    prompt = cli._pending_input.get_nowait()
+    assert "Resume reviewing the inventory." in prompt
+    assert "Verify these call IDs first: maybe-sent" in prompt
+
+
+@pytest.mark.parametrize("target", ["../other-profile", "0" * 32])
+def test_rollover_keeps_current_session_when_recovery_is_unavailable(tmp_path, monkeypatch, target):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    cli = _prepare_cli_with_active_session(tmp_path)
+    cli._pending_input = queue.Queue()
+    original_id = cli.session_id
+
+    cli.process_command(f"/rollover {target}")
+
+    assert cli.session_id == original_id
+    assert cli._pending_input.empty()
+
+
+@pytest.mark.parametrize("stop", [None, "unknown_tool", "queued_input", "interrupted", "disabled", "no_progress", "limit"])
+def test_terminal_automatically_continues_across_rollovers(tmp_path, monkeypatch, stop):
+    from types import SimpleNamespace
+
+    from agent.ace_flight_recorder import ACEFlightRecorder
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    cli = _prepare_cli_with_active_session(tmp_path)
+    cli.config = {"adaptive_context": {"auto_rollover": stop != "disabled"}}
+    calls = []
+
+    def chat(prompt, images):
+        calls.append((cli.session_id, prompt, images, list(cli.conversation_history)))
+        if len(calls) == 3 and stop != "limit":
+            return
+        recovery = ACEFlightRecorder(tmp_path, cli.session_id)
+        if len(calls) != 2 or stop != "no_progress":
+            recovery.checkpoint_text(f"Finished part {len(calls)}", "")
+        if stop == "unknown_tool":
+            recovery.tools_started([SimpleNamespace(id="unknown")])
+        assert recovery.save_handoff(f"Start part {len(calls) + 1}")
+        cli._rollover_recovery_id = recovery.id
+        if stop == "queued_input":
+            cli._pending_input.put("New user input")
+        if stop == "interrupted":
+            cli.agent._interrupt_requested = True
+
+    monkeypatch.setattr(cli, "chat", chat)
+    cli._chat_with_rollovers("Do the work", images=["attachment"])
+
+    expected_calls = {None: 3, "no_progress": 2, "limit": 6}.get(stop, 1)
+    assert len(calls) == expected_calls
+    assert len({session_id for session_id, *_ in calls}) == expected_calls
+    for part, (session_id, prompt, images, history) in enumerate(calls[1:], 2):
+        assert f"Start part {part}" in prompt
+        assert images is None
+        assert history == []
+    assert cli._session_db.get_session(calls[0][0]) is not None
+    if stop == "queued_input":
+        assert cli._pending_input.get_nowait() == "New user input"
 
 
 class _FakeCompressor:

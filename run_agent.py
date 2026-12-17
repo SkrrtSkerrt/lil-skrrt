@@ -3230,6 +3230,9 @@ class AIAgent:
                 text = text.lstrip("\n")
         if not text:
             return
+        recorder = getattr(self, "_ace_flight", None)
+        if recorder is not None:
+            recorder.delta("visible", text)
         callbacks = [cb for cb in (self.stream_delta_callback, self._stream_callback) if cb is not None]
         delivered = False
         for cb in callbacks:
@@ -3243,6 +3246,9 @@ class AIAgent:
 
     def _fire_reasoning_delta(self, text: str) -> None:
         """Fire reasoning callback if registered."""
+        recorder = getattr(self, "_ace_flight", None)
+        if recorder is not None:
+            recorder.delta("reasoning")
         cb = self.reasoning_callback
         if cb is not None:
             try:
@@ -3258,6 +3264,9 @@ class AIAgent:
         or status line so the user isn't staring at a frozen screen while a
         large tool payload (e.g. a 45 KB write_file) is being generated.
         """
+        recorder = getattr(self, "_ace_flight", None)
+        if recorder is not None:
+            recorder.delta("tool")
         cb = self.tool_gen_callback
         if cb is not None:
             try:
@@ -4123,6 +4132,9 @@ class AIAgent:
         file reads/writes may do so only when their target paths do not overlap.
         """
         tool_calls = assistant_message.tool_calls
+        recorder = getattr(self, "_ace_flight", None)
+        if recorder is not None:
+            recorder.tools_started(tool_calls)
 
         # Allow _vprint during tool execution even with stream consumers
         self._executing_tools = True
@@ -4215,7 +4227,21 @@ class AIAgent:
     ) -> Dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
         from agent.conversation_loop import run_conversation
-        return run_conversation(self, user_message, system_message, conversation_history, task_id, stream_callback, persist_user_message)
+        previous_recorder = getattr(self, "_ace_flight", None)
+        self._ace_flight = None
+        result = None
+        try:
+            result = run_conversation(
+                self, user_message, system_message, conversation_history, task_id,
+                stream_callback, persist_user_message,
+            )
+            return result
+        finally:
+            recorder, self._ace_flight = self._ace_flight, previous_recorder
+            if recorder is not None and recorder.finish(result):
+                if result is not None:
+                    result["recovery_id"] = recorder.id
+                self._emit_status(f"[ACE] Recovery checkpoint saved ({recorder.id})")
 
     def chat(self, message: str, stream_callback: Optional[callable] = None) -> str:
         """

@@ -2077,6 +2077,10 @@ def cmd_postinstall(args):
 def cmd_model(args):
     """Select default model — starts with provider selection, then model picker."""
     _require_tty("model")
+    if getattr(args, "refresh", False):
+        from hermes_cli.models import clear_provider_models_cache
+
+        clear_provider_models_cache()
     select_provider_and_model(args=args)
 
 
@@ -11108,6 +11112,11 @@ def main():
         "model",
         help="Select default model and provider",
         description="Interactively select your inference provider and default model",
+    )
+    model_parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Invalidate cached model catalogs before opening the picker",
     )
     model_parser.add_argument(
         "--portal-url",

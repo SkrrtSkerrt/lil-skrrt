@@ -1,9 +1,11 @@
 """Budget the final Ollama payload and classify incomplete generations."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
+import json
 import logging
 import math
+import re
 import time
 
 import httpx
@@ -21,6 +23,8 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class ContextSettings:
     enabled: bool = True
+    long_output: bool = False
+    flight_recorder: bool = True
     preferred_output_tokens: int = 8192
     minimum_output_tokens: int = 2048
     safety_margin_tokens: int = 2048
@@ -50,6 +54,8 @@ class OllamaContext:
     advertised: int | None = None
     modelfile: int | None = None
     thinking_values: tuple[str | bool, ...] = ()
+    model_path: str | None = None
+    llamacpp: bool = False
 
     @property
     def reduced_reasoning(self):
@@ -91,7 +97,7 @@ def positive_int(value):
 def assess_budget(settings, metadata, *, model, provider, estimated_input,
                   configured=None, requested_context=None, output_limit=None,
                   actual_prompt=None, allow_smaller=False, reclaimed_reserve=0,
-                  calibrated=False):
+                  calibrated=False, long_output=False):
     backend = metadata.runtime or metadata.modelfile or 4096
     capacity = min(filter(None, (
         backend, metadata.advertised, positive_int(configured),
@@ -107,12 +113,19 @@ def assess_budget(settings, metadata, *, model, provider, estimated_input,
     reclaim = max(0, estimated_input + max(1, target) + margin - capacity)
     required = available < minimum or bool(reclaim and not allow_smaller)
     effective = 0 if required else min(desired, available)
+    if long_output and not required and metadata.runtime and actual_prompt is not None:
+        # Maximise generation after satisfying the ordinary budget. An
+        # optional increase is never itself a reason to compact history.
+        effective = min(positive_int(output_limit) or capacity, max(effective, available - reclaimed_reserve))
+        desired = max(desired, effective)
     return ContextBudget(
         model, provider, metadata.runtime, configured, metadata.advertised, capacity,
         estimated_input, actual_prompt, desired, effective, 0, margin, available,
         estimated_input / capacity, required, reclaim,
-        "provider-calibrated heuristic" if calibrated else "request-size heuristic",
-        "low" if metadata.runtime is None else "estimated",
+        "Ollama rendered prompt" if actual_prompt is not None else (
+            "provider-calibrated heuristic" if calibrated else "request-size heuristic"
+        ),
+        "tokenized" if actual_prompt is not None else ("low" if metadata.runtime is None else "estimated"),
         "COMPRESS_BEFORE_DISPATCH" if required else (
             "ADJUST_OUTPUT" if effective < desired else "DISPATCH"
         ),
@@ -120,7 +133,7 @@ def assess_budget(settings, metadata, *, model, provider, estimated_input,
 
 
 @lru_cache(maxsize=32)
-def _show(endpoint, model, key, cache_period):
+def _show(endpoint, model, key, cache_period, _model_digest):
     try:
         response = httpx.post(f"{endpoint}/api/show", json={"model": model},
                               headers=_auth_headers(key), timeout=2,
@@ -141,7 +154,12 @@ def _show(endpoint, model, key, cache_period):
                 modelfile = positive_int(int(parts[1]))
         thinking = data.get("thinking") or {}
         values = thinking.get("values", []) if isinstance(thinking, dict) else []
+        model_path = next((
+            line.removeprefix("FROM ") for line in (data.get("modelfile") or "").splitlines()
+            if line.startswith("FROM /")
+        ), None)
         return OllamaContext(
+            model_path=model_path,
             advertised=min(capacities, default=None), modelfile=modelfile,
             thinking_values=tuple(value for value in values if type(value) in (str, bool)),
         )
@@ -165,21 +183,25 @@ def discover_ollama(base_url, model, key=""):
         # A known Ollama endpoint still gets a conservative budget if /ps fails.
         models = []
     bare = _strip_provider_prefix(model)
-    static = _show(endpoint, bare, key, int(time.monotonic() // 30))
     def tagged(name):
         return name if ":" in name.rsplit("/", 1)[-1] else name + ":latest"
 
     allocations = [
-        row["context_length"] for row in models
+        row for row in models
         if isinstance(row, dict)
         and tagged(str(row.get("name") or row.get("model") or "")) == tagged(bare)
         and positive_int(row.get("context_length"))
     ]
-    if static is None and not allocations:
+    allocation = min(allocations, key=lambda row: row["context_length"], default={})
+    digest = allocation.get("digest")
+    # Include the loaded digest in the metadata cache key for model replacements.
+    static = _show(endpoint, bare, key, int(time.monotonic() // 30), digest if isinstance(digest, str) else None)
+    if static is None and not allocation:
         return None
     static = static or OllamaContext()
-    return OllamaContext(min(allocations, default=None), static.advertised,
-                         static.modelfile, static.thinking_values)
+    if not allocation:
+        return static
+    return replace(static, runtime=allocation["context_length"], llamacpp=allocation.get("runner") == "llamacpp")
 
 
 def request_tokens(payload):
@@ -190,6 +212,30 @@ def request_tokens(payload):
         rough += len(str(spec)) // 3
     # Allow for chat templates, tool wrappers and denser-than-English text.
     return math.ceil(rough * 1.2) + 16 + 6 * len(messages)
+
+
+def preflight_prompt_tokens(agent, metadata, payload, estimate, output_limit, *, force=False):
+    """Get a rendered count on long prompts, with the heuristic as a fallback."""
+    if not (metadata.runtime and metadata.llamacpp and metadata.model_path):
+        return None
+    window = min(filter(None, (
+        metadata.runtime or metadata.modelfile or 4096, metadata.advertised,
+        positive_int(agent._config_context_length), requested_context(payload),
+    )))
+    settings = agent._adaptive_context
+    output = min(settings.preferred_output_tokens, positive_int(output_limit) or settings.preferred_output_tokens)
+    # Leave the short-context path alone. Near the limit, count even when the
+    # heuristic still fits so a dense prompt cannot silently overshoot it.
+    verify_at = window * 0.75 - output - settings.safety_margin_tokens
+    if not force and estimate < verify_at:
+        # UTF-8 bytes catch dense text that the character heuristic misses.
+        wire_text = json.dumps([payload.get("messages"), payload.get("tools")], ensure_ascii=False)
+        if len(wire_text.encode("utf-8", errors="replace")) < verify_at:
+            return None
+    from agent.ollama_prompt_count import count_ollama_prompt
+
+    key = agent.api_key if isinstance(agent.api_key, str) else ""
+    return count_ollama_prompt(agent.base_url, key, metadata, payload)
 
 
 def prompt_usage(usage):
@@ -235,6 +281,56 @@ def continuation_suffix(previous, current):
         if prefix.endswith("\n\n") and tail.endswith(prefix):
             return current[size:]
     return current
+
+
+_FENCE_LINE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$", re.MULTILINE)
+
+
+def _open_fence_offset(text):
+    fence = None
+    offset = None
+    for match in _FENCE_LINE.finditer(text):
+        marker, info = match.groups()
+        if fence is None:
+            fence, offset = marker, match.start()
+        elif marker.startswith(fence) and not info.strip():
+            fence = offset = None
+    return offset
+
+
+def has_open_code_fence(text):
+    """Check Markdown fence structure without claiming language-level validation."""
+    return _open_fence_offset(text) is not None
+
+
+def prose_checkpoint(text):
+    """Return the committed paragraphs and the clipped text after them."""
+    boundary = text.rfind("\n\n")
+    if boundary >= 0:
+        open_fence = _open_fence_offset(text[:boundary + 2])
+        if open_fence is not None:
+            boundary = text.rfind("\n\n", 0, open_fence)
+        if boundary >= 0 and text[:boundary].strip():
+            return text[:boundary + 2], text[boundary + 2:]
+    return "", text
+
+
+def prose_continuation_messages(text, *, resume_mid_paragraph=False):
+    headings = [line[:120] for line in text.splitlines() if line.startswith("#") and " " in line]
+    tail = text[-2400:]
+    if resume_mid_paragraph:
+        instruction = "Continue exactly from the end of the supplied excerpt, including any unfinished sentence."
+    else:
+        instruction = "Start with the next paragraph or section after the last completed one in the excerpt."
+    if headings:
+        instruction += " Recent headings already delivered: " + " | ".join(headings[-8:]) + "."
+    return [
+        {"role": "assistant", "content": tail},
+        {"role": "user", "content": (
+            instruction + " Keep the original requirements and format. Return only the remaining "
+            "answer, without repeating completed material or calling tools."
+        )},
+    ]
 
 
 def agent_ollama_context(agent, model=None):
@@ -326,37 +422,66 @@ def valid_tool_batch(calls, tools, completed_ids=()):
     return True
 
 
-def guarded_summary(agent, messages, output_limit):
-    """Budget a toolless request and keep automatic compaction on the local model."""
+def guarded_summary(agent, messages, output_limit, *, retry_on_length=False):
+    """Budget a toolless local summary and optionally retry a capped generation."""
     metadata = agent_ollama_context(agent)
     if metadata is None or agent._interrupt_requested:
         return None
-    payload = agent._build_api_kwargs(messages)
-    payload.pop("tools", None)
-    payload.pop("tool_choice", None)
-    payload.pop("response_format", None)
-    apply_ollama_reasoning(payload, metadata, override=metadata.reduced_reasoning)
-    inputs = dict(
-        model=agent.model, provider=agent.provider,
-        configured=agent._config_context_length, estimated_input=request_tokens(payload),
-        requested_context=requested_context(payload),
-        output_limit=min(output_limit, positive_int(agent.max_tokens) or output_limit),
-        allow_smaller=True,
-    )
-    budget = assess_budget(agent._adaptive_context, metadata, **inputs)
+
+    def prepare(source, limit, runtime):
+        payload = agent._build_api_kwargs(source)
+        for key in ("tools", "tool_choice", "response_format"):
+            payload.pop(key, None)
+        extra = dict(payload.get("extra_body") or {})
+        for key in ("tools", "tool_choice", "response_format", "format"):
+            extra.pop(key, None)
+        payload["extra_body"] = extra
+        apply_ollama_reasoning(payload, runtime, override=runtime.reduced_reasoning)
+        output_cap = min(limit, positive_int(agent.max_tokens) or limit)
+        estimate = request_tokens(payload)
+        actual = preflight_prompt_tokens(agent, runtime, payload, estimate, output_cap)
+        budget = assess_budget(
+            agent._adaptive_context, runtime, model=agent.model, provider=agent.provider,
+            configured=agent._config_context_length, estimated_input=estimate if actual is None else actual,
+            actual_prompt=actual, requested_context=requested_context(payload), output_limit=output_cap,
+            allow_smaller=True,
+        )
+        return payload, budget
+
+    payload, budget = prepare(messages, output_limit, metadata)
     if budget.compression_required and metadata.runtime is None:
         metadata = probe_ollama_allocation(agent, metadata, payload["model"])
-        budget = assess_budget(agent._adaptive_context, metadata, **inputs)
-    logger.info("ACE_BUDGET_CHECK purpose=summary %s", budget)
-    if budget.compression_required or agent._interrupt_requested:
-        return None
-    apply_output_budget(payload, budget)
-    try:
-        response = agent._interruptible_api_call(payload)
-        if not agent._interrupt_requested and response.choices[0].finish_reason == "stop":
+        payload, budget = prepare(messages, output_limit, metadata)
+    for attempt in range(2 if retry_on_length else 1):
+        logger.info("ACE_BUDGET_CHECK purpose=summary %s", budget)
+        if budget.compression_required or agent._interrupt_requested:
+            return None
+        apply_output_budget(payload, budget)
+        try:
+            response = agent._interruptible_api_call(payload)
+            finish = response.choices[0].finish_reason
+        except Exception as exc:
+            logger.info("ACE_COMPRESSION_FAILED summary_error_type=%s", type(exc).__name__)
+            return None
+        if agent._interrupt_requested:
+            return None
+        if finish == "stop":
             return response
-    except Exception as exc:
-        logger.info("ACE_COMPRESSION_FAILED summary_error_type=%s", type(exc).__name__)
+        if finish != "length" or not retry_on_length or attempt:
+            return None
+        previous_cap = budget.effective_output_tokens
+        retry_messages = [*messages[:-1], dict(messages[-1], content=messages[-1]["content"] + (
+            "\n\nWrite a concise, complete handoff. Keep confirmed decisions, completed actions, "
+            "artifact references, and remaining work. Omit repeated narrative and raw tool logs."
+        ))]
+        metadata = agent_ollama_context(agent)
+        if metadata is None:
+            return None
+        payload, budget = prepare(retry_messages, output_limit * 2, metadata)
+        logger.info("ACE_SUMMARY_RETRY previous_cap=%d retry_cap=%d", previous_cap, budget.effective_output_tokens)
+        recorder = getattr(agent, "_ace_flight", None)
+        if recorder is not None:
+            recorder.event("summary_retry", previous_cap=previous_cap, retry_cap=budget.effective_output_tokens)
     return None
 
 

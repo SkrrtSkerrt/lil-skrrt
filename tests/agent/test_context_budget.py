@@ -4,7 +4,7 @@ import pytest
 
 from agent.context_budget import (
     ContextSettings, OllamaContext, assess_budget, classify_truncation,
-    continuation_suffix, prompt_usage, request_tokens,
+    continuation_suffix, preflight_prompt_tokens, prompt_usage, request_tokens,
 )
 
 
@@ -75,3 +75,61 @@ def test_overlap_leaves_short_repetition_and_code_intact():
     assert continuation_suffix("opening\n" + repeated, repeated + "next") == "next"
     assert continuation_suffix("repeat\n\n", "repeat\n\nnext") == "repeat\n\nnext"
     assert continuation_suffix("```\n" + repeated, repeated + "next") == repeated + "next"
+
+
+def test_tokenized_budget_can_replace_a_conservative_estimate():
+    measured = budget(55000, actual_prompt=55000)
+    assert measured.effective_output_tokens == 8192
+    assert measured.actual_prompt_tokens == 55000
+    assert measured.token_estimation_confidence == "tokenized"
+    assert budget(58570).compression_required
+
+
+def test_dense_input_triggers_preflight_when_the_character_estimate_is_low(monkeypatch):
+    agent = SimpleNamespace(
+        _config_context_length=65536, _adaptive_context=ContextSettings(),
+        base_url="http://127.0.0.1:11434/v1", api_key="",
+    )
+    metadata = OllamaContext(65536, model_path="/models/test", llamacpp=True)
+    monkeypatch.setattr("agent.ollama_prompt_count.count_ollama_prompt", lambda *_: 51000)
+    payload = {"messages": [{"role": "user", "content": "界" * 17000}]}
+    assert request_tokens(payload) < 10000
+    assert preflight_prompt_tokens(agent, metadata, payload, request_tokens(payload), 8192) == 51000
+
+
+def test_long_output_uses_verified_headroom_and_honors_an_explicit_cap():
+    measured = budget(49151, actual_prompt=49151, long_output=True)
+    assert measured.effective_output_tokens == 14337
+    assert 49151 + measured.effective_output_tokens + measured.safety_margin == 65536
+    assert budget(49151, actual_prompt=49151, long_output=True, output_limit=9000).effective_output_tokens == 9000
+    assert budget(49151, long_output=True).effective_output_tokens == 8192
+    assert budget(62000, actual_prompt=62000, long_output=True).compression_required
+
+
+@pytest.mark.parametrize("retry_finish", ["stop", "length"])
+def test_guarded_compaction_retries_once_without_tools_and_never_accepts_partial(monkeypatch, retry_finish):
+    from unittest.mock import Mock
+
+    from agent.context_budget import guarded_summary
+
+    first = SimpleNamespace(choices=[SimpleNamespace(finish_reason="length")])
+    retry = SimpleNamespace(choices=[SimpleNamespace(finish_reason=retry_finish)])
+    agent = SimpleNamespace(
+        model="local-test", provider="custom", base_url="http://localhost:11434/v1", api_mode="chat_completions",
+        api_key="", _adaptive_context=ContextSettings(), _config_context_length=65536,
+        _interrupt_requested=False, max_tokens=5000,
+        _build_api_kwargs=lambda messages: {
+            "model": "local-test", "messages": messages, "tools": [{"function": {"name": "tool"}}],
+            "extra_body": {"tool_choice": "auto"},
+        },
+        _interruptible_api_call=Mock(side_effect=[first, retry]),
+    )
+    monkeypatch.setattr("agent.context_budget.discover_ollama", lambda *_: OllamaContext(65536))
+    messages = [{"role": "user", "content": "Summarize the completed work."}]
+    result = guarded_summary(agent, messages, 2600, retry_on_length=True)
+    assert result is (retry if retry_finish == "stop" else None)
+    payloads = [call.args[0] for call in agent._interruptible_api_call.call_args_list]
+    assert [p["max_tokens"] for p in payloads] == [2600, 5000]
+    assert all("tools" not in p and "tool_choice" not in p["extra_body"] for p in payloads)
+    assert "concise, complete handoff" in payloads[1]["messages"][-1]["content"]
+    assert messages == [{"role": "user", "content": "Summarize the completed work."}]

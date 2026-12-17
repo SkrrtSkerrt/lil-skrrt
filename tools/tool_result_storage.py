@@ -25,6 +25,7 @@ Defense against context-window overflow operates at three levels:
 import logging
 import os
 import shlex
+import tempfile
 import uuid
 
 from tools.budget_config import (
@@ -94,6 +95,30 @@ def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
     return result.get("returncode", 1) == 0
 
 
+def _write_durable_local_result(content):
+    """Keep a private tool artifact in the profile beyond sandbox cleanup."""
+    from hermes_constants import get_hermes_home
+
+    root = get_hermes_home() / "tool-results"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=root, prefix="result-", suffix=".txt", mode="w",
+            encoding="utf-8", delete=False,
+        ) as stream:
+            path = stream.name
+            stream.write(content)
+        return path
+    except (OSError, UnicodeError):
+        if path is not None:
+            try:
+                os.unlink(path)
+            except OSError:
+                logger.debug("Could not clean up incomplete tool artifact %s", path)
+        raise
+
+
 def _build_persisted_message(
     preview: str,
     has_more: bool,
@@ -128,6 +153,7 @@ def maybe_persist_tool_result(
     threshold: int | float | None = None,
     *,
     preserve_on_failure: bool = False,
+    durable_local: bool = False,
 ) -> str:
     """Layer 2: persist oversized result into the sandbox, return preview + path.
 
@@ -142,6 +168,7 @@ def maybe_persist_tool_result(
         env: The active BaseEnvironment instance, or None.
         config: BudgetConfig controlling thresholds and preview size.
         threshold: Explicit override; takes precedence over config resolution.
+        durable_local: Prefer profile storage for results from a local environment.
 
     Returns:
         Original content if small, or <persisted-output> replacement.
@@ -158,6 +185,15 @@ def maybe_persist_tool_result(
     remote_path = f"{storage_dir}/{tool_use_id}.txt"
     preview, has_more = generate_preview(content, max_chars=config.preview_size)
 
+    if durable_local and env is not None:
+        from tools.environments.local import LocalEnvironment
+
+        if isinstance(env, LocalEnvironment):
+            try:
+                path = _write_durable_local_result(content)
+                return _build_persisted_message(preview, has_more, len(content), path)
+            except (OSError, UnicodeError):
+                logger.warning("Could not retain tool result in the local profile")
     if env is not None:
         try:
             if _write_to_sandbox(content, remote_path, env):
@@ -187,6 +223,8 @@ def enforce_turn_budget(
     tool_messages: list[dict],
     env=None,
     config: BudgetConfig = DEFAULT_BUDGET,
+    *,
+    durable_local: bool = False,
 ) -> list[dict]:
     """Layer 3: enforce aggregate budget across all tool results in a turn.
 
@@ -224,6 +262,7 @@ def enforce_turn_budget(
             env=env,
             config=config,
             threshold=0,
+            durable_local=durable_local, preserve_on_failure=durable_local,
         )
         if replacement != content:
             total_size -= size

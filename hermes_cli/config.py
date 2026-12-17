@@ -880,6 +880,9 @@ DEFAULT_CONFIG = {
 
     "adaptive_context": {
         "enabled": True,
+        "long_output": False,
+        "flight_recorder": True,
+        "auto_rollover": True,
         "preferred_output_tokens": 8192,
         "minimum_output_tokens": 2048,
         "safety_margin_tokens": 2048,

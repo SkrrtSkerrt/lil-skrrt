@@ -7097,6 +7097,121 @@ class LilSkrrtCLI:
         _cprint(f"  Original session: {parent_session_id}")
         _cprint(f"  Branch session:   {new_session_id}")
 
+    def _handle_rollover_command(self, command):
+        """Save a handoff and submit it as the first prompt of a fresh session."""
+        from agent.ace_flight_recorder import ACEFlightRecorder
+        from agent.conversation_compression import save_context_pressure_handoff
+
+        parts = command.split()
+        if len(parts) > 2 or (len(parts) == 2 and not re.fullmatch(r"[0-9a-f]{32}", parts[1])):
+            _cprint("  Usage: /rollover [ACE recovery ID]")
+            return
+        pending = getattr(self, "_pending_input", None)
+        if pending is None or self._agent_running or not pending.empty():
+            _cprint("  Run /rollover in an idle terminal session with no queued inputs.")
+            return
+
+        if len(parts) == 2:
+            recovery_id = parts[1]
+        else:
+            history = self.conversation_history
+            if not self.agent or not history:
+                _cprint("  Start a conversation first, or use /rollover <ACE recovery ID>.")
+                return
+            request = next((
+                message["content"] for message in history
+                if message.get("role") == "user" and isinstance(message.get("content"), str)
+            ), None)
+            recorder = ACEFlightRecorder(
+                get_hermes_home(), self.session_id, request, source_messages=history,
+            )
+            _cprint("  Saving this session and preparing a continuation prompt…")
+            if not save_context_pressure_handoff(
+                self.agent, recorder, history, -1, "", "", include_history=True,
+            ):
+                _cprint("  Could not save the handoff. Your current session is still open.")
+                return
+            recorder.finish({"completed": False})
+            recovery_id = recorder.id
+
+        prompt = self._load_rollover_prompt(recovery_id)
+        if prompt is None:
+            return
+        if not pending.empty():
+            _cprint(f"  Handoff saved. Run /rollover {recovery_id} once queued inputs finish.")
+            return
+        self.new_session()
+        pending.put(prompt)
+        _cprint(f"  Continuing from ACE recovery {recovery_id}.")
+
+    def _load_rollover_prompt(self, recovery_id, *, automatic=False, require_progress=False):
+        if not re.fullmatch(r"[0-9a-f]{32}", recovery_id):
+            return None
+        path = get_hermes_home() / "ace" / "recovery" / f"{recovery_id}.json"
+        try:
+            checkpoint = json.loads(path.read_text(encoding="utf-8"))
+            handoff = checkpoint.get("handoff") if isinstance(checkpoint, dict) else None
+            if not isinstance(handoff, str) or not handoff.strip():
+                raise ValueError("missing handoff")
+        except (OSError, ValueError):
+            _cprint(f"  No saved handoff for ACE recovery {recovery_id}.")
+            return
+
+        unknown = set(checkpoint.get("tool_outcomes_unknown") or ())
+        for message in checkpoint.get("source_messages") or ():
+            if message.get("role") == "assistant":
+                unknown.update(
+                    call["id"] for call in message.get("tool_calls") or () if call.get("id")
+                )
+            elif message.get("role") == "tool":
+                unknown.discard(message.get("tool_call_id"))
+        if automatic and unknown:
+            _cprint("  ACE paused because some tool outcomes still need verification.")
+            return None
+        if require_progress and not (checkpoint.get("accepted_text") or checkpoint.get("tool_results")):
+            _cprint("  ACE paused because the fresh session made no recorded progress.")
+            return None
+        prompt = (
+            "Continue the task below from the first unfinished step. Use verified results "
+            "already recorded and avoid repeating completed work. If the work is already "
+            "complete, report that. The previous session's evidence is saved at "
+            f"{path}. Use targeted reads if you need additional evidence."
+        )
+        if checkpoint.get("accepted_text"):
+            prompt += "\nIf finishing a written answer, continue from the accepted text and avoid repeating it."
+        if unknown:
+            prompt += (
+                "\nPause before repeating or depending on any action whose outcome is unknown. "
+                f"Verify these call IDs first: {', '.join(sorted(unknown))}."
+            )
+        return f"{prompt}\n\n{handoff}"
+
+    def _chat_with_rollovers(self, message, images=None):
+        """Run one terminal input and any ACE continuations it produces."""
+        enabled = (self.config.get("adaptive_context") or {}).get("auto_rollover", True)
+        max_rollovers = 5
+        for rollover_count in range(max_rollovers + 1):
+            self._rollover_recovery_id = None
+            self.chat(message, images=images)
+            recovery_id = self._rollover_recovery_id
+            if not enabled or not recovery_id:
+                return
+            if rollover_count == max_rollovers:
+                _cprint(f"  ACE reached the automatic rollover limit. Resume with /rollover {recovery_id}.")
+                return
+            message = self._load_rollover_prompt(
+                recovery_id, automatic=True, require_progress=rollover_count > 0,
+            )
+            if message is None:
+                _cprint(f"  Resume manually with /rollover {recovery_id}.")
+                return
+            if (self._should_exit or not self._pending_input.empty() or not self._interrupt_queue.empty()
+                    or getattr(self.agent, "_interrupt_requested", False)):
+                return
+            self.new_session(silent=True)
+            images = None
+            _cprint(f"  Continuing automatically from ACE recovery {recovery_id} in a fresh session.")
+
     def save_conversation(self):
         """Save the current conversation to a JSON snapshot under ~/.hermes/sessions/saved/.
 
@@ -8721,6 +8836,8 @@ class LilSkrrtCLI:
         elif canonical == "handoff":
             if not self._handle_handoff_command(cmd_original):
                 return False
+        elif canonical == "rollover":
+            self._handle_rollover_command(cmd_original)
         elif canonical == "new":
             # Strip inline-skip tokens (now/--yes/-y) before deriving the title
             # so "/new now My Session" yields title="My Session" instead of
@@ -12409,6 +12526,10 @@ class LilSkrrtCLI:
             # Expose the flag for post-turn hooks (e.g. goal continuation)
             # so they can skip themselves when the turn was user-cancelled.
             self._last_turn_interrupted = _interrupted_this_turn
+            self._rollover_recovery_id = (
+                result.get("rollover_recovery_id")
+                if result and not result.get("completed") and not _interrupted_this_turn else None
+            )
             if _interrupted_this_turn:
                 pending_message = result.get("interrupt_message") or interrupt_msg
                 # Add indicator that we were interrupted
@@ -14901,9 +15022,16 @@ class LilSkrrtCLI:
                     app.invalidate()  # Refresh status line
 
                     try:
-                        self.chat(user_input, images=submit_images or None)
+                        self._chat_with_rollovers(user_input, images=submit_images or None)
                     finally:
                         self._agent_running = False
+                        # Input can arrive after the agent thread has stopped
+                        # listening for interrupts but before the CLI is idle.
+                        while True:
+                            try:
+                                self._pending_input.put(self._interrupt_queue.get_nowait())
+                            except queue.Empty:
+                                break
                         self._spinner_text = ""
                         self._tool_start_time = 0.0
                         self._pending_tool_info.clear()

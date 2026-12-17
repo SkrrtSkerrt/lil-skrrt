@@ -503,6 +503,25 @@ def test_cmd_model_falls_back_to_auto_on_invalid_provider(monkeypatch, capsys):
     assert "No change." in output
 
 
+def test_cmd_model_refresh_clears_cache_before_picker(monkeypatch):
+    calls = []
+    monkeypatch.setattr(hermes_main, "_require_tty", lambda _command: None)
+    monkeypatch.setattr(
+        "hermes_cli.models.clear_provider_models_cache",
+        lambda: calls.append("refresh"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        hermes_main,
+        "select_provider_and_model",
+        lambda args=None: calls.append("picker"),
+    )
+
+    hermes_main.cmd_model(SimpleNamespace(refresh=True))
+
+    assert calls == ["refresh", "picker"]
+
+
 def test_model_flow_custom_saves_verified_v1_base_url(monkeypatch, capsys):
     monkeypatch.setattr(
         "hermes_cli.config.get_env_value",
