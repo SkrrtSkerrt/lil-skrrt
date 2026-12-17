@@ -10,7 +10,7 @@ import httpx
 def _loopback_listeners():
     """Return IPv4 loopback listener ports and their kernel-reported Unix UIDs."""
     try:
-        lines = Path("/proc/net/tcp").read_text().splitlines()[1:]
+        lines = Path("/proc/net/tcp").read_text(encoding="ascii").splitlines()[1:]
     except OSError:
         return {}
     listeners = {}
@@ -25,7 +25,7 @@ def _loopback_listeners():
 def _has_ipv6_listener(port):
     """Avoid redirecting a configured localhost endpoint to a peer on IPv4."""
     try:
-        lines = Path("/proc/net/tcp6").read_text().splitlines()[1:]
+        lines = Path("/proc/net/tcp6").read_text(encoding="ascii").splitlines()[1:]
     except FileNotFoundError:
         return False
     except OSError:
